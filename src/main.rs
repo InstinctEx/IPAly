@@ -1,0 +1,399 @@
+use clap::{Parser, Subcommand, ValueEnum};
+use ipaly::{Bundle, Mode, inspect, plan};
+use ipaly::{account, provision, refresh, sign, usb, workflow};
+use std::{fs::File, io::BufReader, path::PathBuf, process::ExitCode, time::Instant};
+#[derive(Parser)]
+#[command(
+    version,
+    about = "Inspect, sign, export and install iOS development apps"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+    #[arg(long, global = true)]
+    json: bool,
+}
+#[derive(Subcommand)]
+enum Command {
+    /// Manage a direct developer session. Sign in through the desktop secure fields.
+    Account {
+        #[command(subcommand)]
+        action: Account,
+    },
+    /// Enumerate connected USB devices without pairing.
+    Devices,
+    /// Request pairing. Approve Trust on the selected phone.
+    Pair {
+        id: String,
+    },
+    /// Show valid Apple Development Keychain fingerprints.
+    Identities,
+    /// Allow Xcode to create or update one App ID, profiles, device and certificate.
+    Provision {
+        #[arg(long)]
+        team: String,
+        #[arg(long)]
+        device: String,
+        #[arg(long)]
+        bundle_id: String,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        approve: bool,
+    },
+    /// Validate inputs and return the digest to confirm.
+    Preflight(Prepare),
+    /// Sign a copy and write a new IPA.
+    Export {
+        #[command(flatten)]
+        inputs: Prepare,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        confirm: String,
+    },
+    /// Install on this Mac (--mac) or install or upgrade over USB.
+    Install {
+        #[command(flatten)]
+        inputs: Prepare,
+        #[arg(long)]
+        confirm: String,
+        #[arg(long)]
+        remember: bool,
+    },
+    RefreshList,
+    /// Upgrade an existing app from protected inputs.
+    Refresh {
+        key: String,
+        #[arg(long = "profile")]
+        profiles: Vec<PathBuf>,
+    },
+    /// Delete local refresh data without touching the phone.
+    Forget {
+        key: String,
+    },
+    /// Manage hourly refresh checks.
+    Schedule {
+        #[arg(value_parser=["enable","disable","status"])]
+        action: String,
+    },
+    CheckDue,
+    /// List components without extracting the archive.
+    Inspect {
+        ipa: PathBuf,
+    },
+    /// Preview candidate IDs without contacting Apple.
+    Plan {
+        ipa: PathBuf,
+        #[arg(long, value_enum, default_value = "main-only")]
+        mode: Policy,
+    },
+}
+#[derive(Subcommand)]
+enum Account {
+    Login {
+        /// Use the bundled provider or an explicitly selected HTTPS V3 URL.
+        #[arg(long, default_value = "local")]
+        provider: String,
+    },
+    /// Check authentication data without accessing an Apple Account.
+    Diagnose {
+        #[arg(long, default_value = "local")]
+        provider: String,
+        /// Check or prepare the app's local virtual identity while signed out.
+        #[arg(long = "remember", visible_alias = "local")]
+        local: bool,
+        /// Clear the failed app-local virtual identity once, then check a new one.
+        #[arg(long, requires = "local")]
+        reset: bool,
+    },
+    Status {
+        /// Check for a session without opening a Keychain approval dialog.
+        #[arg(long)]
+        quiet: bool,
+    },
+    Logout,
+    Preview(Registration),
+    /// Fetch profiles only if all registrations and a signing identity already exist.
+    Resolve(Registration),
+    Prepare {
+        #[command(flatten)]
+        request: Registration,
+        #[arg(long)]
+        confirm: String,
+    },
+}
+#[derive(clap::Args)]
+struct Registration {
+    ipa: PathBuf,
+    #[arg(long)]
+    team: String,
+    #[arg(long, required_unless_present = "mac", conflicts_with = "mac")]
+    device: Option<String>,
+    /// Prepare profiles for this Apple silicon Mac.
+    #[arg(long)]
+    mac: bool,
+    #[arg(long, value_enum, default_value = "main-only")]
+    mode: Policy,
+    #[arg(long = "remove-extension")]
+    removed: Vec<String>,
+    #[arg(long = "library")]
+    libraries: Vec<PathBuf>,
+}
+impl Registration {
+    fn submit(self, approval: account::Request<'_>) -> anyhow::Result<()> {
+        emit(account::request(
+            &self.ipa,
+            &self.team,
+            self.device.as_deref(),
+            matches!(self.mode, Policy::SeparateProfiles),
+            &self.removed,
+            &self.libraries,
+            approval,
+        )?)
+    }
+}
+#[derive(Clone, ValueEnum)]
+enum Policy {
+    MainOnly,
+    SeparateProfiles,
+}
+
+#[derive(clap::Args)]
+struct Prepare {
+    ipa: PathBuf,
+    #[arg(long)]
+    identity: String,
+    #[arg(long, conflicts_with = "mac")]
+    device: Option<String>,
+    /// Validate the profile against this Apple silicon Mac for installation or export.
+    #[arg(long, conflicts_with_all = ["device", "wifi_refresh", "auto_renew"])]
+    mac: bool,
+    #[arg(long = "profile", required = true)]
+    profiles: Vec<PathBuf>,
+    #[arg(long = "library")]
+    libraries: Vec<PathBuf>,
+    #[arg(long, value_enum, default_value = "main-only")]
+    mode: Policy,
+    #[arg(long)]
+    remove_extensions: bool,
+    /// Omit a specific PlugIns/*.appex using its exact path from inspect --json.
+    #[arg(long = "remove-extension", conflicts_with = "remove_extensions")]
+    remove_paths: Vec<String>,
+    /// Allow saved refreshes to use this already-paired phone over Wi-Fi.
+    #[arg(long)]
+    wifi_refresh: bool,
+    /// Use a saved developer session to renew profiles for existing registrations.
+    #[arg(long, requires = "device")]
+    auto_renew: bool,
+}
+impl Prepare {
+    fn inputs(self) -> anyhow::Result<workflow::Inputs> {
+        let p = self;
+        Ok(workflow::Inputs {
+            ipa: p.ipa,
+            profiles: p.profiles,
+            libraries: p.libraries,
+            options: workflow::Options {
+                identity: p.identity,
+                device: if p.mac {
+                    Some(ipaly::mac_target::provisioning_udid()?)
+                } else {
+                    p.device
+                },
+                wifi_refresh: p.wifi_refresh,
+                auto_renew: p.auto_renew,
+                separate: matches!(p.mode, Policy::SeparateProfiles),
+                remove_extensions: p.remove_extensions,
+                remove_paths: p.remove_paths,
+            },
+        })
+    }
+}
+fn emit(data: impl serde::Serialize) -> anyhow::Result<()> {
+    println!("{}", serde_json::to_string(&data)?);
+    Ok(())
+}
+fn show(kind: &str, b: &Bundle) {
+    println!(
+        "{kind:<21}{} ({})",
+        b.label(),
+        b.info.bundle_id.as_deref().unwrap_or("unknown")
+    );
+}
+fn run() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    let (path, mode) = match cli.command {
+        Command::Account { action } => {
+            return match action {
+                Account::Login { provider } => match account::login(&provider) {
+                    Ok(value) => emit(value),
+                    Err(error) => {
+                        emit(account::login_failure(&error))?;
+                        anyhow::bail!("Sign-in failed")
+                    }
+                },
+                Account::Diagnose {
+                    local,
+                    reset,
+                    provider,
+                } => match account::diagnose(local, reset, &provider) {
+                    Ok(value) => emit(value),
+                    Err(error) => {
+                        emit(account::login_failure(&error))?;
+                        anyhow::bail!("Authentication diagnostic failed")
+                    }
+                },
+                Account::Status { quiet } => emit(account::status(quiet)?),
+                Account::Logout => account::logout(),
+                Account::Preview(request) => request.submit(account::Request::Preview),
+                Account::Resolve(request) => request.submit(account::Request::Resolve),
+                Account::Prepare { request, confirm } => {
+                    request.submit(account::Request::Approve(&confirm))
+                }
+            };
+        }
+        Command::Devices => return emit(usb::devices()?),
+        Command::Identities => return emit(sign::identities()?),
+        Command::Pair { id } => return usb::pair(&id),
+        Command::Provision {
+            team,
+            device,
+            bundle_id,
+            output,
+            approve,
+        } => {
+            anyhow::ensure!(
+                approve,
+                "Review team, device and App ID before approving Xcode account changes"
+            );
+            anyhow::ensure!(
+                usb::devices()?.iter().any(|d| d.id == device),
+                "Reconnect the selected phone"
+            );
+            return provision::provision(&team, &device, &bundle_id, &output);
+        }
+        Command::Preflight(p) => return emit(workflow::preflight(p.inputs()?)?),
+        Command::Export {
+            inputs,
+            output,
+            confirm,
+        } => {
+            return emit(workflow::execute(
+                inputs.inputs()?,
+                &confirm,
+                workflow::Destination::Export(&output),
+                false,
+            )?);
+        }
+        Command::Install {
+            inputs,
+            confirm,
+            remember,
+        } => {
+            let destination = if inputs.mac {
+                workflow::Destination::Mac
+            } else {
+                workflow::Destination::Phone
+            };
+            return emit(workflow::execute(
+                inputs.inputs()?,
+                &confirm,
+                destination,
+                remember,
+            )?);
+        }
+        Command::RefreshList => return emit(refresh::list()?),
+        Command::Refresh { key, profiles } => return emit(refresh::refresh(&key, profiles)?),
+        Command::Forget { key } => return refresh::forget(&key),
+        Command::Schedule { action } => {
+            return emit(serde_json::json!({"enabled":refresh::schedule(&action)?}));
+        }
+        Command::CheckDue => return refresh::check_due(),
+        Command::Inspect { ipa } => (ipa, None),
+        Command::Plan { ipa, mode } => (
+            ipa,
+            Some(match mode {
+                Policy::MainOnly => Mode::MainOnly,
+                Policy::SeparateProfiles => Mode::SeparateProfiles,
+            }),
+        ),
+    };
+    let start = Instant::now();
+    let inv = inspect(BufReader::new(File::open(path)?))?;
+    let elapsed = start.elapsed();
+    let preview = mode.map(|m| plan(&inv, m));
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(
+                &serde_json::json!({"inventory":inv,"plan":preview,"inspection_ms":elapsed.as_secs_f64()*1000.})
+            )?
+        );
+        return Ok(());
+    }
+    show("App", &inv.app);
+    let info = &inv.app.info;
+    println!(
+        "Version              {}\nBuild                {}\nMinimum OS           {}",
+        info.version.as_deref().unwrap_or("unknown"),
+        info.build.as_deref().unwrap_or("unknown"),
+        info.minimum_os.as_deref().unwrap_or("unknown")
+    );
+    println!("Extensions           {}", inv.extensions.len());
+    for b in &inv.extensions {
+        show("  Extension", b)
+    }
+    for b in &inv.nested_apps {
+        show("Nested app", b)
+    }
+    for (label, list) in [
+        ("Frameworks", &inv.frameworks),
+        ("Libraries", &inv.libraries),
+        ("Unrecognized", &inv.unknown),
+    ] {
+        println!("{label:<21}{}", list.len());
+        for item in list {
+            println!("  {item}")
+        }
+    }
+    let warnings = if let Some(p) = preview {
+        println!(
+            "Signing mode         {}",
+            match p.mode {
+                Mode::MainOnly => "Main bundle only",
+                Mode::SeparateProfiles => "Separate profiles",
+            }
+        );
+        println!(
+            "IDs requested        {}",
+            if p.ids_requested.is_empty() {
+                "unknown".into()
+            } else {
+                p.ids_requested.join(", ")
+            }
+        );
+        println!(
+            "New registrations    {}, pending account lookup\nRemaining capacity   unknown",
+            p.new_registrations_max
+                .map_or("unknown".into(), |n| format!("0–{n}"))
+        );
+        p.warnings
+    } else {
+        inv.warnings
+    };
+    for w in warnings {
+        println!("Warning              {w}")
+    }
+    println!("Inspection           {elapsed:.2?}");
+    Ok(())
+}
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {}", format!("{e:#}").escape_debug());
+            ExitCode::FAILURE
+        }
+    }
+}

@@ -1,0 +1,4 @@
+aiohttp==3.14.5
+certifi==2026.11.20
+PyInstaller==6.22.3
+unicorn==2.1.4
