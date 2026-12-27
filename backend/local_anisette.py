@@ -81,6 +81,9 @@ class MacEngine:
         checked(self.adi.provisioning_end(session, ptm, tk))
         checked(self.adi.set_routing(DSID, routing))
         self.routing = routing
+        return self.snapshot()
+
+    def snapshot(self):
         # The legacy whole-machine adi.pb must not be restored; the per-user
         # store is the one the runtime actually opens on subsequent launches.
         files = {path[len(STORE_DIR):]: encode(bytes(data))
@@ -89,10 +92,22 @@ class MacEngine:
         if not files:
             raise ValueError("Authentication runtime did not create its virtual store")
         state = json.dumps({"version": STATE_VERSION, "identifier": encode(self.key),
-                            "routing": routing, "files": files}).encode()
+                            "routing": self.routing, "files": files}).encode()
         if len(state) > MAX_STATE:
             raise ValueError("Authentication state too large")
         return state
+
+    def synchronize(self, challenge):
+        result = checked(self.adi.synchronize(DSID, challenge))
+        if not result["mid"] or not result["srm"]:
+            raise ValueError("Incomplete synchronization result")
+        return {"result": "Synchronize", "mid": encode(result["mid"]),
+                "srm": encode(result["srm"]), "adi_pb": encode(self.snapshot())}
+
+    def update_routing(self, routing):
+        checked(self.adi.set_routing(DSID, routing))
+        self.routing = routing
+        return self.snapshot()
 
     def provisioned(self):
         return self.adi.is_machine_provisioned(DSID).ok
@@ -128,17 +143,22 @@ class Backend:
     async def get_headers(self, request):
         try:
             data = await request.json()
-            # The current local protocol does not implement resynchronization. Fail
-            # safely rather than pretending an old OTP satisfies the request.
-            if data.get("sim") is not None:
-                raise ValueError("Resynchronization requires signing in again")
+            if "sim" in data and "routing" in data:
+                raise ValueError("Ambiguous synchronization step")
+            challenge = decode(data["sim"], 65536) if "sim" in data else None
+            route = routing_value(data["routing"]) if "routing" in data else None
             key = identifier(data["identifier"])
             state = decode(data["adi_pb"])
             async with self.lock:
                 engine = await self.run(self.engine, key, state)
                 if not await self.run(engine.provisioned):
                     return web.json_response({"result": "GetHeadersError", "message": "Local authentication state could not be restored; sign in again"})
+                if challenge is not None:
+                    return web.json_response(await self.run(engine.synchronize, challenge))
+                updated = await self.run(engine.update_routing, route) if route is not None else None
                 headers = await self.run(engine.headers)
+                if updated is not None:
+                    headers["adi_pb"] = encode(updated)
             return web.json_response(headers)
         except Exception:
             return web.json_response({"result": "GetHeadersError", "message": "Local authentication data unavailable"})

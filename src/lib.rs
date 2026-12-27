@@ -330,6 +330,7 @@ pub fn plan(inv: &Inventory, mode: Mode) -> Plan {
 }
 pub mod account;
 mod certificate;
+pub mod customize;
 mod local_anisette;
 pub mod mac_target;
 mod macho;

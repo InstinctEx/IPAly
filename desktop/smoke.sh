@@ -23,3 +23,4 @@ done
 swiftc desktop/Bridge.swift desktop/Account.swift desktop/Model.swift desktop/scripts/Smoke.swift -o "$tmp/smoke"
 "$tmp/smoke" "${CARGO_TARGET_DIR:-target}/release/IPAly.app/Contents/MacOS/ipaly-cli" "$file" "$@"
 python3 backend/smoke.py "${CARGO_TARGET_DIR:-target}/release/IPAly.app/Contents/MacOS/anisette-local"
+bash desktop/scripts/transfer-smoke.sh

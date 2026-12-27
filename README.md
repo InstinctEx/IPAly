@@ -36,7 +36,7 @@ IPAly checks the installed app’s signing identity and login storage before upd
 2. Open **Saved apps** with the clock button. Check the bundle ID and expiry. Choose **Refresh…** to run it now.
 3. For automatic checks, click **Enable** next to **Hourly background refresh**. If it says **Disable**, checks are already on.
 
-Keep the Mac awake and the phone reachable. The scheduler checks at login and hourly, and attempts renewal during the final 48 hours. A direct renewal stops before reinstalling if Apple returns the same expiry.
+**Saved apps** shows the last background check and offers **Repair** if the helper moved. Keep the Mac awake and the phone reachable. The scheduler checks at login and hourly, and attempts renewal during the final 48 hours. A direct renewal stops before reinstalling if Apple returns the same expiry.
 
 [Refresh setup, troubleshooting and local data](docs/refresh.md)
 
@@ -62,13 +62,17 @@ Frameworks and linked libraries use no additional App IDs. The offline estimate 
 
 Update the installed copy in place with the same team, App ID prefix and bundle ID. IPAly preserves the installed app’s default Keychain group and checks access again on refresh. Keep **Adapt unsupported permissions** enabled to match shared Keychain requests between the app and its extensions.
 
-Shared files and preferences require the same registered App Group in the participating profiles. For team-suffixed updates IPAly also checks for the corresponding team-suffixed App Group. IPAly cannot grant the original publisher’s permissions or restore expired sessions. See [login storage](docs/sign.md#login-storage) for details.
+If an extension needs shared storage, **Settings → Set up the app’s shared group** lets you review the group and affected App IDs before changing your account. Shared files and preferences require the same registered App Group in the participating profiles. For team-suffixed updates IPAly also checks for the corresponding team-suffixed App Group. IPAly cannot grant the original publisher’s permissions or restore expired sessions. See [login storage](docs/sign.md#login-storage) for details.
 
 **If Photos says you’re signed out**, open the main app and confirm the account, then retry **Photos → Share**. Keep the Share extension selected. Leave **Allow this update even if it may sign me out** off to stop an update that would drop protected storage access. [What worked on iPhone](docs/sign.md#iphone-sharing-test)
 
 ## Add a custom library
 
 Choose **Settings → Custom libraries → Add…**, select your `.dylib`, then click **Start**. IPAly uses the library’s internal name, so you can leave the downloaded filename alone. It reuses an existing link or adds one before signing the working copy. Your original IPA stays unchanged.
+
+With permission adaptation enabled, **Settings → App identity and debugging** lets you rename the staged app or opt into debugger access if the profile allows it. Leave the suffix empty for normal updates. A suffix creates a separate copy with its own data.
+
+**Account resources…** lists App IDs and development certificates. Revoking a certificate can stop other apps from launching. For a read-only view of development apps on the phone, use **Settings → Installed development apps…**.
 
 Only add code you trust. It runs inside the app and can access its data. See [signing details](docs/sign.md) for supported formats.
 
@@ -78,7 +82,7 @@ Only add code you trust. It runs inside the app and can access its data. See [si
 
 **This Mac** checks the development profile against the Mac’s provisioning identifier. IPAly installs a signed wrapper in `/Applications/iOS` and opens it by default. In Settings, turn off **Open after install** to launch it later.
 
-Existing Mac apps are protected. To uninstall one, quit it, open that folder in Finder with **⇧⌘G**, then move the outer app to the Trash.
+Quit the Mac app before updating it. IPAly asks before replacing a matching signed wrapper. To remove it, select **This Mac → Settings → Manage installed Mac apps…** and confirm **Move to Trash**. You can also move the outer app to the Trash in Finder.
 
 The [Preview sample](samples/preview/README.md) was signed, installed and launched on Apple silicon using the Command Line Tools. Other builds depend on their capabilities and profiles.
 

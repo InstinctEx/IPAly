@@ -14,6 +14,34 @@ struct AccountEvent: Decodable {
     let sms, unknown, retry, expired: Bool?
     let numbers: [TrustedNumber]?
 }
+struct AppGroupReview: Decodable {
+    let identifier: String
+    let create: Bool
+    let enable, assign: [String]
+}
+struct SigningOverrides: Decodable {
+    let suffix, display_name: String?
+    let debug: Bool
+}
+struct CertificateList: Decodable {
+    struct Entry: Decodable {
+        let name, machine_name, serial, status, digest: String?
+        let expires: TimeInterval?
+        let has_local_key: Bool?
+    }
+    let team: String
+    let certificates: [Entry]
+}
+struct AppIDList: Decodable {
+    struct Entry: Decodable {
+        let identifier: String
+        let name: String?
+        let expires: TimeInterval?
+    }
+    let team: String
+    let apps: [Entry]
+    let available, maximum: Int?
+}
 struct AccountPlan: Decodable {
     let ids, new_ids, source_ids: [String]
     let personal: Bool
@@ -24,7 +52,12 @@ struct AccountPlan: Decodable {
     let digest: String
     let available: Int?
     let credentials: Credentials?
-    var changesAccount: Bool { register_device || create_certificate || !new_ids.isEmpty }
+    let app_group: AppGroupReview?
+    let customization: SigningOverrides?
+    var requiresReview: Bool {
+        customization?.suffix != nil || customization?.display_name != nil || customization?.debug == true
+    }
+    var changesAccount: Bool { register_device || create_certificate || !new_ids.isEmpty || app_group != nil }
     var insufficientCapacity: Bool { available.map { $0 >= 0 && $0 < new_ids.count } ?? false }
 }
 struct Credentials: Decodable {

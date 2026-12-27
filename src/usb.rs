@@ -27,6 +27,76 @@ struct TrustPending;
 
 struct Homebrew;
 
+// Installer output can include absolute paths, app names and device identifiers.
+// Only emit the known stage and an optional bounded integer to the GUI.
+fn progress(line: &str) -> Option<(&'static str, Option<u8>)> {
+    let line = line.trim();
+    let stage = if line.starts_with("Copying ") || line.starts_with("Copying:") {
+        "transfer"
+    } else if line.starts_with("Install:")
+        || line.starts_with("Upgrade:")
+        || line.starts_with("Installing ")
+        || line.starts_with("Upgrading ")
+    {
+        "install"
+    } else {
+        return None;
+    };
+    let percent = line
+        .strip_suffix("%)")
+        .and_then(|s| s.rsplit_once('('))
+        .and_then(|(_, n)| n.parse::<u8>().ok())
+        .filter(|n| *n <= 100);
+    Some((stage, percent))
+}
+
+fn read_output(stream: impl Read, listing: bool, report: bool) -> Result<String> {
+    let limit = if listing {
+        32 * 1024 * 1024
+    } else {
+        512 * 1024
+    };
+    let mut bytes = Vec::new();
+    let mut line_start = 0;
+    let mut chunk = [0; 8192];
+    let mut previous = None;
+    let mut sent = 0;
+    let mut stream = stream.take(limit + 1);
+    loop {
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        let start = bytes.len();
+        bytes.extend_from_slice(&chunk[..n]);
+        ensure!(bytes.len() <= limit as usize, "USB response too large");
+        if report && sent < 512 {
+            for i in start..bytes.len() {
+                if !matches!(bytes[i], b'\r' | b'\n') {
+                    continue;
+                }
+                let line = &bytes[line_start..i];
+                line_start = i + 1;
+                if line.len() <= 4096
+                    && sent < 512
+                    && let Ok(line) = std::str::from_utf8(line)
+                    && let Some(event) = progress(line)
+                    && previous != Some(event)
+                {
+                    let (stage, percent) = event;
+                    eprintln!(
+                        "IPALY_PROGRESS {}",
+                        serde_json::json!({"stage":stage,"percent":percent})
+                    );
+                    previous = Some(event);
+                    sent += 1;
+                }
+            }
+        }
+    }
+    String::from_utf8(bytes).context("USB response is not UTF-8")
+}
+
 impl Tools for Homebrew {
     fn run(&self, tool: &str, args: &[&str], seconds: u64) -> Result<String> {
         let path = ["/opt/homebrew/bin", "/usr/local/bin"]
@@ -49,13 +119,11 @@ impl Tools for Homebrew {
             .spawn()
             .with_context(|| format!("Cannot start {tool}. Check your Homebrew installation"))?;
         let stdout = child.stdout.take().context("Missing USB output pipe")?;
-        const LIMIT: u64 = 512 * 1024;
-        let output = thread::spawn(move || {
-            let mut buf = String::new();
-            stdout.take(LIMIT + 1).read_to_string(&mut buf)?;
-            ensure!(buf.len() <= LIMIT as usize, "USB response too large");
-            Ok::<_, anyhow::Error>(buf)
-        });
+        let listing = tool == "ideviceinstaller" && args.contains(&"list");
+        let report = tool == "ideviceinstaller"
+            && !listing
+            && std::env::var_os("IPALY_PROGRESS").as_deref() == Some("1".as_ref());
+        let output = thread::spawn(move || read_output(stdout, listing, report));
         let errors = child.stderr.take().map(|stream| {
             thread::spawn(move || {
                 let mut bytes = vec![];
@@ -219,6 +287,29 @@ fn validate_pair(tools: &dyn Tools, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// A GUI that opted into the control channel must explicitly proceed. Treat
+/// an interrupted GUI as cancellation before pausing any recipe or sending data.
+pub(crate) fn confirm_transfer() -> Result<()> {
+    if std::env::var_os("IPALY_TRANSFER_GATE").as_deref() != Some("1".as_ref()) {
+        return Ok(());
+    }
+    eprintln!("IPALY_PROGRESS {}", serde_json::json!({"stage":"ready"}));
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(accept_transfer(std::io::stdin().lock()));
+    });
+    ensure!(
+        rx.recv_timeout(Duration::from_secs(30)).unwrap_or(false),
+        "Cancelled before transfer. No device change was attempted."
+    );
+    Ok(())
+}
+
+fn accept_transfer(mut input: impl Read) -> bool {
+    let mut reply = [0];
+    input.read_exact(&mut reply).is_ok() && reply == [1]
+}
+
 /// Call with a private, already signed and verified IPA from the signing stage.
 pub(crate) fn install(
     id: &str,
@@ -326,7 +417,46 @@ pub(crate) fn installed_build(id: &str, bundle: &str) -> Result<Option<String>> 
     lookup(&Homebrew, id, bundle)
 }
 
-fn lookup(tools: &dyn Tools, id: &str, bundle: &str) -> Result<Option<String>> {
+fn development(signer: &str) -> bool {
+    signer.starts_with("Apple Development:") || signer.starts_with("iPhone Developer:")
+}
+
+#[derive(Serialize)]
+pub struct DevelopmentApp {
+    bundle_id: String,
+    build: Option<String>,
+    signer: String,
+}
+
+/// List only recognized development signatures on an already paired phone.
+/// A signer may identify an individual. Return only the issuer class to the UI.
+pub fn installed_apps(id: &str) -> Result<Vec<DevelopmentApp>> {
+    development_apps(&Homebrew, id)
+}
+
+fn development_apps(tools: &dyn Tools, id: &str) -> Result<Vec<DevelopmentApp>> {
+    let mut results = Vec::new();
+    for app in installed(tools, id)? {
+        let Some(signer) = app.signer.as_deref().filter(|s| development(s)) else {
+            continue;
+        };
+        ensure!(
+            app.id.len() <= 255 && !app.id.is_empty() && !app.id.chars().any(char::is_control),
+            "Invalid installed app identifier"
+        );
+        results.push(DevelopmentApp {
+            bundle_id: app.id,
+            build: app
+                .build
+                .filter(|s| s.len() <= 128 && !s.chars().any(char::is_control)),
+            signer: signer.split(':').next().unwrap_or_default().into(),
+        });
+    }
+    results.sort_by(|a, b| a.bundle_id.cmp(&b.bundle_id));
+    Ok(results)
+}
+
+fn installed(tools: &dyn Tools, id: &str) -> Result<Vec<Installed>> {
     connected(tools, id)?;
     validate_pair(tools, id)?;
     let listing = tools
@@ -351,6 +481,11 @@ fn lookup(tools: &dyn Tools, id: &str, bundle: &str) -> Result<Option<String>> {
         )?;
     let apps: Vec<Installed> =
         plist::from_bytes(listing.as_bytes()).context("Cannot verify installed apps")?;
+    Ok(apps)
+}
+
+fn lookup(tools: &dyn Tools, id: &str, bundle: &str) -> Result<Option<String>> {
+    let apps = installed(tools, id)?;
     let mut matching = apps
         .into_iter()
         .filter(|a| a.id.eq_ignore_ascii_case(bundle));
@@ -362,9 +497,7 @@ fn lookup(tools: &dyn Tools, id: &str, bundle: &str) -> Result<Option<String>> {
         "Ambiguous installed app ID. No changes made."
     );
     ensure!(
-        app.signer.as_deref().is_some_and(
-            |s| s.starts_with("Apple Development:") || s.starts_with("iPhone Developer:")
-        ),
+        app.signer.as_deref().is_some_and(development),
         "An app with this ID is already installed without a recognized development signature. It was left unchanged."
     );
     let build = app
@@ -422,6 +555,70 @@ mod tests {
     const ID: &str = "01234567-0000000000000000";
     const BUNDLE: &str = "org.example.app";
     const FILE: &str = "/temporary folder/Example.ipa";
+
+    #[test]
+    fn disabled_or_closed_desktop_channel_never_proceeds() {
+        for input in [&[][..], &[0], &[2]] {
+            assert!(!accept_transfer(input));
+        }
+        assert!(accept_transfer(&[1][..]));
+    }
+
+    #[test]
+    fn progress_only_contains_stage_and_bounded_percentage() {
+        assert_eq!(
+            progress("Copying 'private' to device... (43%)"),
+            Some(("transfer", Some(43)))
+        );
+        assert_eq!(
+            progress("Upgrade: Installing (78%)"),
+            Some(("install", Some(78)))
+        );
+        assert_eq!(
+            progress("Install: Complete (100%)"),
+            Some(("install", Some(100)))
+        );
+        assert_eq!(
+            progress("Install: private details (101%)"),
+            Some(("install", None))
+        );
+        assert_eq!(progress("unrelated 5%"), None);
+    }
+
+    #[test]
+    fn app_inventory_has_a_separate_output_limit() -> Result<()> {
+        let bytes = vec![b'x'; 600 * 1024];
+        assert_eq!(
+            read_output(bytes.as_slice(), true, false)?.len(),
+            bytes.len()
+        );
+        assert!(read_output(bytes.as_slice(), false, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn overview_requires_pairing_and_omits_personal_signer_data() -> Result<()> {
+        let fake = Fake {
+            installed: true,
+            ..Fake::default()
+        };
+        let result = development_apps(&fake, ID)?;
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].bundle_id, BUNDLE);
+        assert_eq!(result[0].signer, "Apple Development");
+        assert!(!development("Apple iPhone OS Application Signing"));
+        assert!(
+            development_apps(
+                &Fake {
+                    no_record: true,
+                    ..Fake::default()
+                },
+                ID
+            )
+            .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn storage_metadata_requires_exact_app_and_signed_owner() -> Result<()> {

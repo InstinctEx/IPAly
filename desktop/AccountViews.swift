@@ -158,6 +158,7 @@ struct AccountPanel: View {
     @ObservedObject var model: Workbench
     @Binding var signIn: Bool
     @LocalState private var signOut = false
+    @LocalState private var resources = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -180,6 +181,13 @@ struct AccountPanel: View {
                         Text("\(team.name) · \(team.id)").tag(team.id)
                     }
                 }
+                Button("Account resources…") { resources = true }
+                    .disabled(model.teamID.isEmpty || model.needsSignIn)
+                if model.adapt {
+                    Toggle("Set up the app’s shared group", isOn: $model.provisionGroups)
+                    Text("For apps that request their primary App Group. Review any registration and assignment before signing. Leave off to use existing profile grants.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 if model.managed {
                     Label("Profiles ready", systemImage: "checkmark.circle.fill")
                         .foregroundStyle(.green)
@@ -192,6 +200,12 @@ struct AccountPanel: View {
                 }
                 Text("Prepare development profiles for the selected destination without Xcode.")
                     .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .sheet(isPresented: $resources) {
+            AccountResources(team: model.teamID) {
+                model.invalidateProfiles()
+                model.scan()
             }
         }
         .alert("Sign out on this Mac?", isPresented: $signOut) {
@@ -215,6 +229,14 @@ struct RegistrationSheet: View {
                     LabeledContent("Account", value: model.account?.email ?? "")
                     LabeledContent("Team", value: request.teamID)
                     LabeledContent("Device", value: model.destinationLabel)
+                    if let options = request.plan.customization {
+                        if let name = options.display_name { LabeledContent("Display name", value: name) }
+                        if let suffix = options.suffix { LabeledContent("Bundle suffix", value: suffix) }
+                        if options.debug {
+                            Label("Debugger attachment requested", systemImage: "exclamationmark.triangle")
+                                .foregroundStyle(.orange)
+                        }
+                    }
                     if request.plan.other_copy {
                         Label("Separate installation", systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
                         Text("The installed copy uses a team suffix. The original bundle ID cannot update it or access its private logins. Cancel and choose Match installed team suffix in Settings to update that copy.").fixedSize(horizontal: false, vertical: true)
@@ -253,6 +275,13 @@ struct RegistrationSheet: View {
                     ForEach(request.plan.ids, id: \.self) { identifier in
                         LabeledContent(request.plan.new_ids.contains(identifier) ? "Register" : "Reuse", value: identifier)
                     }
+                    if let group = request.plan.app_group {
+                        Divider()
+                        LabeledContent(group.create ? "Create App Group" : "Reuse App Group", value: group.identifier).font(.headline)
+                        ForEach(group.enable, id: \.self) { LabeledContent("Enable App Groups", value: $0) }
+                        ForEach(group.assign, id: \.self) { LabeledContent("Assign group to", value: $0) }
+                        Text("This requests assignment even if already present. Other group assignments and builds using these IDs may be affected.").foregroundStyle(.secondary)
+                    }
                     LabeledContent("Apple device list", value: request.plan.register_device ? "Registration required" : "Already registered")
                     if request.plan.register_device {
                         Text("Apple didn’t list this device for the selected team. Approval registers it with Apple.").foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -273,5 +302,137 @@ struct RegistrationSheet: View {
                 }
             }
         }.frame(width: 460, height: 450).padding(26)
+    }
+}
+
+private struct AccountResources: View {
+    private enum SectionChoice: String, CaseIterable {
+        case certificates = "Certificates"
+        case identifiers = "App IDs"
+    }
+    let team: String
+    let onRevocation: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @LocalState private var choice = SectionChoice.certificates
+    @LocalState private var certs: CertificateList?
+    @LocalState private var apps: AppIDList?
+    @LocalState private var selected: CertificateList.Entry?
+    @LocalState private var busy = false
+    @LocalState private var changed = false
+    @LocalState private var error = ""
+    @LocalState private var notice = ""
+    private let helper = Bridge()
+
+    private func expiry(_ seconds: TimeInterval?) -> String {
+        guard let seconds else { return "Expiry unavailable" }
+        let date = Date(timeIntervalSince1970: seconds)
+        return (date < Date() ? "Expired " : "Expires ") + date.formatted(date: .abbreviated, time: .omitted)
+    }
+
+    private func load() async {
+        guard !busy else { return }
+        busy = true
+        error = ""
+        defer { busy = false }
+        do {
+            if choice == .certificates {
+                certs = nil
+                let result: CertificateList = try await helper.read(["account", "certificates", "--team", team])
+                guard result.team == team else { throw Failure("Team changed. Reopen Account resources.") }
+                certs = result
+            } else {
+                apps = nil
+                let result: AppIDList = try await helper.read(["account", "app-ids", "--team", team])
+                guard result.team == team else { throw Failure("Team changed. Reopen Account resources.") }
+                apps = result
+            }
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func revoke(_ item: CertificateList.Entry) async {
+        guard !busy, let serial = item.serial, let digest = item.digest else { return }
+        busy = true
+        error = ""
+        notice = ""
+        certs = nil
+        // Re-read local identities on close even if the server response was lost.
+        changed = true
+        do {
+            try await helper.run(["account", "revoke-certificate", "--team", team, "--serial", serial, "--confirm", digest])
+            notice = "Certificate revoked. Apps signed with it may need to be signed again."
+            busy = false
+            await load()
+        } catch {
+            self.error = error.localizedDescription
+            busy = false
+        }
+    }
+
+    @ViewBuilder private var rows: some View {
+        if choice == .certificates, let certs {
+            if certs.certificates.isEmpty {
+                Text("No development certificates.")
+            }
+            List(certs.certificates.indices, id: \.self) { index in
+                let item = certs.certificates[index]
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(item.name ?? "Development certificate").font(.headline)
+                    if let machine = item.machine_name { Text(machine) }
+                    Text(item.serial ?? "Serial unavailable").font(.system(.caption, design: .monospaced))
+                    HStack {
+                        Text(expiry(item.expires))
+                        if let status = item.status { Text(status) }
+                    }.font(.caption).foregroundStyle(.secondary)
+                    HStack {
+                        Text(item.has_local_key.map { $0 ? "Signing identity on this Mac" : "No matching valid identity" } ?? "Local identity unknown")
+                            .font(.callout)
+                        Spacer()
+                        Button("Revoke…", role: .destructive) { selected = item }
+                            .buttonStyle(.bordered).disabled(item.digest == nil)
+                    }
+                }.padding(.vertical, 6)
+            }
+        } else if choice == .identifiers, let apps {
+            LabeledContent("Available registrations", value: apps.available.map(String.init) ?? "Unknown")
+            if apps.apps.isEmpty { Text("No registered App IDs.") }
+            List(apps.apps.indices, id: \.self) { index in
+                let item = apps.apps[index]
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(item.identifier).font(.headline)
+                    if let name = item.name { Text(name) }
+                    Text(expiry(item.expires)).font(.caption).foregroundStyle(.secondary)
+                }.padding(.vertical, 4)
+            }
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Account resources").font(.title.bold())
+            LabeledContent("Team", value: team)
+            Picker("Resources", selection: $choice) {
+                ForEach(SectionChoice.allCases, id: \.self) { section in Text(section.rawValue).tag(section) }
+            }.labelsHidden().pickerStyle(.segmented).disabled(busy)
+            if !notice.isEmpty { Text(notice).foregroundStyle(.secondary) }
+            if !error.isEmpty { Text(error).foregroundStyle(.orange) }
+            rows.textSelection(.enabled).disabled(busy)
+            Spacer(minLength: 0)
+            HStack {
+                Button("Reload") { Task { await load() } }.disabled(busy)
+                if busy { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction).disabled(busy && changed)
+            }
+        }
+        .padding(24).frame(width: 500, height: 480)
+        .task(id: choice) { await load() }
+        .interactiveDismissDisabled(busy && changed)
+        .onDisappear { if changed { onRevocation() } }
+        .alert("Revoke development certificate?", isPresented: Binding(get: { selected != nil }, set: { if !$0 { selected = nil } }), presenting: selected) { item in
+            Button("Cancel", role: .cancel) {}
+            Button("Revoke", role: .destructive) { Task { await revoke(item) } }
+        } message: { item in
+            Text("Team \(team) · \(item.name ?? "Development certificate") · Serial \(item.serial ?? ""). Other devices and apps using this certificate may stop working. This cannot be undone.")
+        }
     }
 }

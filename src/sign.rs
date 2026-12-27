@@ -14,6 +14,10 @@ use std::{
 };
 
 const APP_ID: &str = "application-identifier";
+const DEBUG: &str = "get-task-allow";
+const PUSH: &str = "aps-environment";
+const DOMAINS: &str = "com.apple.developer.associated-domains";
+const MEMORY: &str = "com.apple.developer.kernel.increased-memory-limit";
 const TEAM: &str = "com.apple.developer.team-identifier";
 const GROUPS: &str = "keychain-access-groups";
 const SECURITY: &str = "/usr/bin/security";
@@ -342,6 +346,24 @@ fn requested_groups<'a>(source: &'a Dictionary, key: &str) -> impl Iterator<Item
         .filter(|s| !s.is_empty() && !s.contains('*'))
 }
 
+pub(crate) fn requested_containers(path: &Path) -> Result<Vec<String>> {
+    let source = Mac.claims(path)?;
+    let names = requested_groups(&source, CONTAINERS)
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    ensure!(names.len() <= 512, "Too many shared storage groups");
+    Ok(names)
+}
+
+pub(crate) fn profile_grants_container(path: &Path, group: &str) -> Result<bool> {
+    let decoded = Mac.decode(&read_small(path)?)?;
+    let grants = decoded
+        .get("Entitlements")
+        .and_then(Value::as_dictionary)
+        .context("Missing profile grants")?;
+    Ok(requested_groups(grants, CONTAINERS).any(|s| s == group))
+}
+
 fn explicit(profile: &Profile, key: &str, name: &str) -> bool {
     requested_groups(&profile.grants, key).any(|s| s == name)
 }
@@ -354,6 +376,7 @@ fn shared_keychain(host: &Profile, main_id: &str, name: &str) -> Result<String> 
 struct Sharing<'a> {
     host: &'a Profile,
     main_id: &'a str,
+    source_id: Option<&'a str>,
     source: &'a Dictionary,
     children: BTreeSet<&'a str>,
     previous: Option<(&'a Storage, bool)>,
@@ -370,11 +393,18 @@ impl Sharing<'_> {
         let own = text(claims, APP_ID)?.to_owned();
         let mut groups = Vec::<Value>::new();
         let mut containers = Vec::<Value>::new();
-        // A matched installation can own group.<original bundle>.<team>.
-        // Resolve only the host's own requested group, never an arbitrary
-        // container from the profile. Both profiles must grant the mapped ID.
+        // A matched installation or second copy can own group.<final ID>.
+        // Only map the host's primary group, using both the source ID and
+        // literal profile grants. Keep the prior group on an in-place update.
         let team_suffix = format!(".{}", self.host.summary.team);
-        let original = self.main_id.strip_suffix(&team_suffix);
+        let original = self
+            .source_id
+            .or_else(|| self.main_id.strip_suffix(&team_suffix))
+            .filter(|id| {
+                self.main_id
+                    .strip_prefix(id)
+                    .is_some_and(|tail| tail.starts_with('.'))
+            });
         let team_group = format!("group.{}", self.main_id);
         for name in requested_groups(source, CONTAINERS) {
             let host_request = requested_groups(self.source, CONTAINERS).any(|g| g == name);
@@ -386,7 +416,7 @@ impl Sharing<'_> {
             };
             let target = if mapped
                 && explicit(self.host, CONTAINERS, &team_group)
-                && (installed(&team_group) || !explicit(self.host, CONTAINERS, name))
+                && (installed(&team_group) || !installed(name))
             {
                 team_group.as_str()
             } else {
@@ -499,6 +529,45 @@ impl Profile {
             .and_then(Value::as_string)
             .is_some_and(|p| allows(p, &format!("{}.{id}", self.prefix)))
     }
+    // Keep only capabilities requested by this executable and granted
+    // literally by its own profile. Never expand wildcard domains or copy
+    // a publisher's production push setting into a development signature.
+    fn adapted_capabilities(&self, source: &Dictionary) -> Dictionary {
+        let mut result = Dictionary::new();
+        if let Some(request) = source.get(PUSH)
+            && matches!(request.as_string(), Some("development" | "production"))
+            && self.grants.get(PUSH) == Some(request)
+        {
+            result.insert(PUSH.into(), request.clone());
+        }
+        if source.get(MEMORY).and_then(Value::as_boolean) == Some(true)
+            && self.grants.get(MEMORY).and_then(Value::as_boolean) == Some(true)
+        {
+            result.insert(MEMORY.into(), true.into());
+        }
+        let domains = requested_groups(source, DOMAINS)
+            .filter(|domain| domain.contains(':') && explicit(self, DOMAINS, domain))
+            .map(Value::from)
+            .collect::<Vec<_>>();
+        if !domains.is_empty() {
+            result.insert(DOMAINS.into(), Value::Array(domains));
+        }
+        result
+    }
+
+    fn set_debug(&self, claims: &mut Dictionary, enabled: bool) -> Result<()> {
+        // Only a deliberate host-app request enables debugger access.
+        claims.remove(DEBUG);
+        if enabled {
+            ensure!(
+                self.grants.get(DEBUG).and_then(Value::as_boolean) == Some(true),
+                "The host profile does not allow debugger access"
+            );
+            claims.insert(DEBUG.into(), true.into());
+        }
+        Ok(())
+    }
+
     fn entitlements(&self, id: &str, mut requested: Dictionary) -> Result<Dictionary> {
         let target = format!("{}.{id}", self.prefix);
         let original = requested.insert(APP_ID.into(), target.clone().into());
@@ -684,6 +753,8 @@ fn bundle_id(path: &Path) -> Result<String> {
 pub struct Signing<'a> {
     pub separate: bool,
     pub personal_team: Option<&'a str>,
+    pub source_id: Option<&'a str>,
+    pub debug: bool,
     pub(crate) previous: Option<(&'a Storage, bool)>,
 }
 
@@ -773,10 +844,16 @@ fn run(
             let mut source = tools
                 .claims(path)
                 .with_context(|| format!("Inspect {:?}", path.file_name()))?;
+            source.remove(DEBUG);
             if policy.personal_team.is_some() {
-                source.retain(|key, _| matches!(key.as_str(), APP_ID | GROUPS | CONTAINERS));
+                source.retain(|key, _| {
+                    matches!(
+                        key.as_str(),
+                        APP_ID | GROUPS | CONTAINERS | PUSH | DOMAINS | MEMORY
+                    )
+                });
             }
-            for key in [GROUPS, CONTAINERS] {
+            for key in [GROUPS, CONTAINERS, DOMAINS] {
                 if let Some(groups) = source.get(key).and_then(Value::as_array) {
                     ensure!(groups.len() <= 512, "Too many shared storage groups");
                 }
@@ -787,6 +864,7 @@ fn run(
     let sharing = Sharing {
         host: &profiles[0],
         main_id: &main_id,
+        source_id: policy.source_id,
         source: &sources[extensions.len()],
         children: sources[..extensions.len()]
             .iter()
@@ -832,7 +910,8 @@ fn run(
             "Profile does not cover {id}. Supply a matching profile or select separate profiles for extensions"
         );
         let mut claims = if policy.personal_team.is_some() {
-            let mut adapted = profile.entitlements(signing_id, Dictionary::new())?;
+            let mut adapted =
+                profile.entitlements(signing_id, profile.adapted_capabilities(source))?;
             sharing
                 .apply(profile, source, &mut adapted, path != &root)
                 .with_context(|| format!("Check shared storage for {id}"))?;
@@ -842,6 +921,7 @@ fn run(
                 .entitlements(signing_id, source.clone())
                 .with_context(|| format!("Check {id}"))?
         };
+        profile.set_debug(&mut claims, path == &root && policy.debug)?;
         if path == &root
             && let Some((previous, allow_reset)) = policy.previous
         {
@@ -950,6 +1030,102 @@ mod tests {
         }
     }
     #[test]
+    fn adaptation_requires_explicit_capability_grants_and_opt_in_debug() -> Result<()> {
+        let fake = Fake::default();
+        let mut profile = validate(vec![], fake.decode(b"org.example")?, ID, Some("phone"), 0)?;
+        let mut source = Dictionary::new();
+        source.insert(PUSH.into(), "production".into());
+        source.insert(MEMORY.into(), true.into());
+        source.insert(DEBUG.into(), true.into());
+        source.insert("com.apple.private.test".into(), true.into());
+        source.insert(
+            DOMAINS.into(),
+            Value::Array(vec![
+                "applinks:example.invalid".into(),
+                "applinks:*.example.invalid".into(),
+                "webcredentials:example.invalid".into(),
+            ]),
+        );
+        profile.grants.insert(PUSH.into(), "development".into());
+        profile
+            .grants
+            .insert("com.apple.private.test".into(), true.into());
+        profile
+            .grants
+            .insert(DOMAINS.into(), Value::Array(vec!["*".into()]));
+        assert!(profile.adapted_capabilities(&source).is_empty());
+
+        source.insert(PUSH.into(), "development".into());
+        profile.grants.insert(
+            DOMAINS.into(),
+            Value::Array(vec![
+                "applinks:example.invalid".into(),
+                "applinks:*.example.invalid".into(),
+                "applinks:other.invalid".into(),
+            ]),
+        );
+        profile.grants.insert(MEMORY.into(), true.into());
+        assert!(profile.adapted_capabilities(&Dictionary::new()).is_empty());
+        let mut adapted = profile.adapted_capabilities(&source);
+        assert_eq!(adapted.len(), 3);
+        assert_eq!(adapted[PUSH].as_string(), Some("development"));
+        assert_eq!(adapted[MEMORY].as_boolean(), Some(true));
+        assert_eq!(
+            list(&adapted, DOMAINS)?,
+            &[Value::String("applinks:example.invalid".into())]
+        );
+        profile.set_debug(&mut adapted, true)?;
+        assert_eq!(adapted[DEBUG].as_boolean(), Some(true));
+        profile.set_debug(&mut adapted, false)?;
+        assert!(!adapted.contains_key(DEBUG));
+        profile.grants.remove(DEBUG);
+        assert!(profile.set_debug(&mut adapted, true).is_err());
+        assert!(!adapted.contains_key(DEBUG));
+        Ok(())
+    }
+
+    #[test]
+    fn custom_suffix_maps_only_the_requested_base_container() -> Result<()> {
+        let fake = Fake::default();
+        let mut profile = validate(
+            vec![],
+            fake.decode(b"org.example.blue")?,
+            ID,
+            Some("phone"),
+            0,
+        )?;
+        let mut source = Dictionary::new();
+        source.insert(
+            CONTAINERS.into(),
+            Value::Array(vec!["group.org.example".into()]),
+        );
+        profile.grants.insert(
+            CONTAINERS.into(),
+            Value::Array(vec!["group.org.example.blue".into()]),
+        );
+        for (original, expect) in [
+            (Some("org.example"), true),
+            (Some("org"), false),
+            (None, false),
+        ] {
+            let plan = Sharing {
+                host: &profile,
+                main_id: "org.example.blue",
+                source_id: original,
+                source: &source,
+                children: BTreeSet::new(),
+                previous: None,
+            };
+            for child in [false, true] {
+                let mut out = profile.entitlements("org.example.blue", Dictionary::new())?;
+                plan.apply(&profile, &source, &mut out, child)?;
+                assert_eq!(out.contains_key(CONTAINERS), expect);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn shared_storage_survives_refresh_and_stays_scoped() -> Result<()> {
         let fake = Fake::default();
         let profile = |id: &[u8]| validate(vec![], fake.decode(id)?, ID, Some("phone"), 0);
@@ -981,6 +1157,7 @@ mod tests {
         let plan = Sharing {
             host: &host,
             main_id: "org.example",
+            source_id: None,
             source: &source,
             children: BTreeSet::from(["OLD.session"]),
             previous: None,
@@ -1056,6 +1233,7 @@ mod tests {
         let plan = Sharing {
             host: &host,
             main_id: id,
+            source_id: None,
             source: &source,
             children: BTreeSet::new(),
             previous: None,
@@ -1136,6 +1314,7 @@ mod tests {
             let plan = Sharing {
                 host: &p,
                 main_id: "org.example",
+                source_id: None,
                 source: &source,
                 children: BTreeSet::from(["OLD.session"]),
                 previous: Some((&old, false)),
@@ -1321,6 +1500,8 @@ mod tests {
                 Some("phone"),
                 Signing {
                     separate,
+                    debug: false,
+                    source_id: None,
                     personal_team: None,
                     previous: None,
                 },
@@ -1340,6 +1521,8 @@ mod tests {
                 Some("phone"),
                 Signing {
                     separate: false,
+                    debug: false,
+                    source_id: None,
                     personal_team: Some(team),
                     previous: None,
                 },
@@ -1450,6 +1633,8 @@ mod tests {
         fs::write(&profile, &new_id)?;
         let policy = Signing {
             separate: false,
+            debug: false,
+            source_id: Some(&original[0]),
             personal_team: Some(team),
             previous: None,
         };
@@ -1529,7 +1714,8 @@ mod tests {
         for library in &libraries {
             let image = crate::macho::read(library, 6)?;
             let id = image.id.context("Missing install name")?;
-            let name = id.strip_prefix("@rpath/").context("Missing library name")?;
+            let name = crate::package::library_name(&id).context("Missing library name")?;
+            let canonical = format!("@rpath/{name}");
             let out = root.join("output.ipa");
             crate::package::pack(root, &out)?;
             let unpacked = tempfile::tempdir()?;
@@ -1539,15 +1725,20 @@ mod tests {
             let executable = path.join(text(&info, "CFBundleExecutable")?);
             let linked = crate::macho::read(&executable, 2)?;
             let direct = format!("@executable_path/Frameworks/{name}");
+            let local = format!("@loader_path/Frameworks/{name}");
             assert_eq!(
                 linked
                     .dependencies
                     .iter()
-                    .filter(|d| *d == &direct || *d == &id)
+                    .filter(|d| *d == &direct || *d == &canonical || *d == &local)
                     .count(),
                 1
             );
             let embedded = path.join("Frameworks").join(name);
+            assert_eq!(
+                crate::macho::read(&embedded, 6)?.id.as_ref(),
+                Some(&canonical)
+            );
             ensure!(
                 Command::new(CODESIGN)
                     .args(["--verify", "--deep", "--strict"])

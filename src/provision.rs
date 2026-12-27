@@ -202,6 +202,8 @@ fn verify(app: &Path, team: &str, device: &str, bundle_id: &str) -> Result<PathB
             std::slice::from_ref(&profile),
             Some(device),
             sign::Signing {
+                source_id: None,
+                debug: false,
                 separate: false,
                 personal_team: None,
                 previous: None,

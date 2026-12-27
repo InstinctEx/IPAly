@@ -1,5 +1,7 @@
 //! Developer account operations are restricted to reviewed, exact iOS IDs.
 //! Never forward raw developer-service errors or plist attachments to the UI.
+mod groups;
+mod resources;
 use anyhow::{Context, Result, anyhow, ensure};
 use isideload::dev::{
     app_ids::{AppId, AppIdsApi, ListAppIdsResponse},
@@ -102,6 +104,7 @@ pub struct Team {
 pub struct Preview {
     pub ids: Vec<String>,
     pub new_ids: Vec<String>,
+    pub app_group: Option<groups::GroupPlan>,
     pub register_device: bool,
     pub create_certificate: bool,
     pub team: String,
@@ -114,6 +117,7 @@ impl Preview {
     pub fn can_reuse(&self) -> bool {
         !self.register_device
             && !self.create_certificate
+            && self.app_group.is_none()
             && self.new_ids.is_empty()
             && !self.identities.is_empty()
     }
@@ -168,6 +172,7 @@ fn estimate(
     Ok(Preview {
         ids: ids.to_vec(),
         new_ids,
+        app_group: None,
         register_device: registered.is_none(),
         create_certificate: identities.is_empty(),
         team: team.into(),
@@ -177,6 +182,35 @@ fn estimate(
     })
 }
 
+async fn confirmed_team(session: &mut DeveloperSession, team: &str) -> Result<DeveloperTeam> {
+    session
+        .list_teams()
+        .await
+        .map_err(|_| anyhow!("Cannot confirm team membership. Check sign-in"))?
+        .into_iter()
+        .find(|t| t.team_id == team)
+        .context("Selected team is unavailable")
+}
+
+fn fingerprint(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut handle = String::with_capacity(40);
+    for b in Sha1::digest(bytes) {
+        let _ = write!(handle, "{b:02X}");
+    }
+    handle
+}
+
+pub(crate) async fn account_resources(
+    session: &mut DeveloperSession,
+    team: &str,
+    owner: &str,
+    action: crate::account::ResourceAction<'_>,
+) -> Result<serde_json::Value> {
+    let team = confirmed_team(session, team).await?;
+    resources::execute(session, &team, owner, action).await
+}
+
 async fn inspect(
     session: &mut DeveloperSession,
     team: &str,
@@ -184,13 +218,7 @@ async fn inspect(
     ids: &[String],
 ) -> Result<State> {
     validate_ids(device, ids)?;
-    let team = session
-        .list_teams()
-        .await
-        .map_err(|_| anyhow!("Cannot confirm team membership. Check sign-in"))?
-        .into_iter()
-        .find(|t| t.team_id == team)
-        .context("Selected team is unavailable")?;
+    let team = confirmed_team(session, team).await?;
     let devices = session
         .list_devices(&team, Ios)
         .await
@@ -211,14 +239,7 @@ async fn inspect(
                 .is_none_or(|d| SystemTime::from(d) > SystemTime::now())
         })
         .filter_map(|c| c.cert_content.as_ref())
-        .map(|data| {
-            use std::fmt::Write;
-            let mut handle = String::with_capacity(40);
-            for b in Sha1::digest(data.as_ref()) {
-                let _ = write!(handle, "{b:02X}");
-            }
-            handle
-        })
+        .map(|data| fingerprint(data.as_ref()))
         .collect::<BTreeSet<_>>();
     local.retain(|id| remote.contains(id));
     local.sort();
@@ -236,8 +257,11 @@ pub async fn preview(
     team: &str,
     device: &str,
     ids: &[String],
+    group_targets: &[String],
 ) -> Result<Preview> {
-    Ok(inspect(session, team, device, ids).await?.plan)
+    let mut state = inspect(session, team, device, ids).await?;
+    groups::inspect(session, &mut state, group_targets).await?;
+    Ok(state.plan)
 }
 
 fn destinations(dir: &Path, count: usize) -> Result<Vec<PathBuf>> {
@@ -328,6 +352,11 @@ pub async fn prepare(
     dir: &Path,
 ) -> Result<(String, Vec<PathBuf>)> {
     let mut state = inspect(session, team, device, &preview.ids).await?;
+    let targets = preview
+        .app_group
+        .as_ref()
+        .map_or(&[][..], |g| g.assign.as_slice());
+    let group = groups::inspect(session, &mut state, targets).await?;
     authorize(&state.plan, preview)?;
     let paths = destinations(dir, preview.ids.len())?;
     let mut identities = preview.identities.clone();
@@ -360,7 +389,18 @@ pub async fn prepare(
         );
         state.records.push(app);
     }
+    groups::prepare(session, &state, group).await?;
     let identity = download(session, &state, &paths, &identities).await?;
+    if let Some(group) = &state.plan.app_group {
+        for (id, path) in state.plan.ids.iter().zip(&paths) {
+            if group.assign.contains(id) {
+                ensure!(
+                    crate::sign::profile_grants_container(path, &group.identifier)?,
+                    "Apple’s profile for {id} does not grant the approved App Group. Review account changes before retrying."
+                );
+            }
+        }
+    }
     Ok((identity, paths))
 }
 
@@ -485,6 +525,29 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn provisioning_a_group_always_requires_review() -> Result<()> {
+        let devices = [DeveloperDevice {
+            name: None,
+            device_number: PHONE.into(),
+            device_id: None,
+            status: None,
+        }];
+        let ids = ["org.example.app".to_owned()];
+        let response = response();
+        let base = || estimate("T", PHONE, &ids, &devices, &response, vec!["CERT".into()]);
+        let mut plan = base()?;
+        assert!(plan.can_reuse());
+        let (group, _) = groups::estimate(&ids, &ids, &response.app_ids, &[])?;
+        assert_eq!(group.identifier, "group.org.example.app");
+        plan.app_group = Some(group);
+        assert!(!plan.can_reuse());
+        assert!(authorize(&plan, &base()?).is_err());
+        assert!(renewal_allowed(&plan, "CERT").is_err());
+        authorize(&plan, &plan)?;
+        Ok(())
+    }
+
     #[test]
     fn renewal_requires_every_resource() -> Result<()> {
         let phones = [DeveloperDevice {

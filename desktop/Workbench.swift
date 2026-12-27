@@ -22,7 +22,6 @@ struct Workspace: View {
     @LocalState private var showExtensions = false
     @LocalState private var resumeLogin = false
     @LocalState private var loginSucceeded = false
-    @Environment(\.scenePhase) private var phase
 
     var body: some View {
         VStack(spacing: 16) {
@@ -62,15 +61,7 @@ struct Workspace: View {
                 .keyboardShortcut(",").help("Signing, libraries and refresh").disabled(model.busy)
         }
         .onAppear { model.scan(initial: true) }
-        .task(id: phase) {
-            guard phase == .active else { return }
-            while !Task.isCancelled {
-                if !showSettings && !showExtensions && !showLibrary && !showInfo {
-                    await model.observeDevices()
-                }
-                do { try await Task.sleep(for: .seconds(2)) } catch { return }
-            }
-        }
+        .observeUSB(model, canSwitch: !showSettings && !showExtensions && !showLibrary && !showInfo)
         .onOpenURL { model.open($0) }
         .sheet(item: $model.registration) { RegistrationSheet(model: model, request: $0) }
         .sheet(isPresented: $model.requestLogin, onDismiss: {

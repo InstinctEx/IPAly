@@ -108,7 +108,11 @@ pub enum AnisetteDataResponse {
 pub trait AnisetteProvider {
     async fn get_anisette_data(&self) -> Result<AnisetteDataResponse, Report>;
 
-    async fn resync(&self, _sim: &str) -> Result<AnisetteDataResponse, Report> {
+    async fn resync(
+        &mut self,
+        _sim: &str,
+        _gs: &GrandSlam,
+    ) -> Result<AnisetteDataResponse, Report> {
         Err(report!("anisette resync not supported by this provider"))
     }
 
@@ -184,9 +188,9 @@ impl AnisetteDataGenerator {
     }
 
     /// Perform a login anisette resync with the server, returning corrected data.
-    pub async fn resync(&mut self, sim: &str) -> Result<Arc<AnisetteData>, Report> {
-        let provider = self.provider.read().await;
-        let data = match provider.resync(sim).await? {
+    pub async fn resync(&mut self, sim: &str, gs: &GrandSlam) -> Result<Arc<AnisetteData>, Report> {
+        let mut provider = self.provider.write().await;
+        let data = match provider.resync(sim, gs).await? {
             AnisetteDataResponse::Data(data) => data,
             _ => {
                 bail!("Anisette provider failed to provide data for resync, needs provisioning");

@@ -167,9 +167,55 @@ fn executable(bundle: &Path, kind: u32) -> Result<(PathBuf, macho::Image)> {
         "Invalid executable name"
     );
     let binary = bundle.join(name);
-    let image = macho::read(&binary, kind)?;
+    let image = if kind == 2 {
+        macho::prepare_executable(&binary)?
+    } else {
+        macho::read(&binary, kind)?
+    };
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
     Ok((binary, image))
+}
+
+// These are install-name conventions, never filesystem search locations.
+fn legacy_name(path: &str) -> Option<&str> {
+    [
+        "/Library/MobileSubstrate/DynamicLibraries/",
+        "/var/jb/Library/MobileSubstrate/DynamicLibraries/",
+        "/Library/MobileSubstrate/",
+    ]
+    .iter()
+    .find_map(|prefix| path.strip_prefix(prefix))
+}
+
+pub(crate) fn library_name(install: &str) -> Option<&str> {
+    [
+        "@rpath/",
+        "@executable_path/Frameworks/",
+        "@loader_path/Frameworks/",
+        "@loader_path/",
+    ]
+    .iter()
+    .find_map(|prefix| install.strip_prefix(prefix))
+    .or_else(|| legacy_name(install))
+    .filter(|s| {
+        s.len() > 6
+            && s.len() <= 255
+            && s.ends_with(".dylib")
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    })
+}
+
+fn embedded_dependency(dep: &str) -> Option<&str> {
+    let relative = dep
+        .strip_prefix("@rpath/")
+        .or_else(|| dep.strip_prefix("@loader_path/"))
+        .or_else(|| dep.strip_prefix("@executable_path/Frameworks/"))
+        .or_else(|| legacy_name(dep))?;
+    if relative.contains([':', '\\']) || relative.split('/').any(|p| matches!(p, "" | "." | "..")) {
+        return None;
+    }
+    Some(relative)
 }
 
 pub fn validate(
@@ -179,7 +225,8 @@ pub fn validate(
     libraries: &[PathBuf],
 ) -> Result<Vec<String>> {
     let app = root.join(&inv.app.path);
-    let (binary, main) = executable(&app, 2)?;
+    let (binary, mut main) = executable(&app, 2)?;
+    let mut links = main.dependencies.clone();
     let mut additions = Vec::new();
     if !remove {
         for ext in &inv.extensions {
@@ -212,35 +259,39 @@ pub fn validate(
             .context("Invalid library name")?;
         let image = macho::read(lib, 6)?;
         let install = image.id.as_deref().context("Library has no install name")?;
-        let name = install
-            .strip_prefix("@rpath/")
-            .context("Expected an @rpath library install name")?;
-        for component in [file_name, name] {
-            ensure!(
-                component.len() <= 255
-                    && component.len() > 6
-                    && component.ends_with(".dylib")
-                    && component
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
-                "Use a simple .dylib filename and install name"
-            );
-        }
+        let name = library_name(install)
+            .context("Use a simple install name. For example, on a private copy run xcrun install_name_tool -id @rpath/Example.dylib Example.dylib")?;
+        ensure!(
+            file_name.len() <= 255
+                && file_name.ends_with(".dylib")
+                && !file_name.contains(['/', ':', '\\'])
+                && !file_name.contains(char::is_control),
+            "Invalid .dylib filename"
+        );
         ensure!(
             targets.insert(name.to_ascii_lowercase()),
             "Multiple selected libraries target {name}. Choose only one."
         );
         let direct = format!("@executable_path/Frameworks/{name}");
         let local = format!("@loader_path/Frameworks/{name}");
-        let linked = main
-            .dependencies
+        let canonical = format!("@rpath/{name}");
+        for dep in &mut links {
+            if dep.strip_prefix("@loader_path/") == Some(name) && main.frameworks {
+                *dep = canonical.clone();
+            } else if legacy_name(dep) == Some(name)
+                || dep.strip_prefix("@loader_path/") == Some(name)
+            {
+                *dep = direct.clone();
+            }
+        }
+        let linked = links
             .iter()
-            .any(|d| d == &direct || d == &local || (d == install && main.frameworks));
+            .any(|d| d == &direct || d == &local || (d == &canonical && main.frameworks));
+        ensure!(
+            !links.contains(&canonical) || main.frameworks,
+            "Existing {canonical} reference has no Frameworks runpath. Add @executable_path/Frameworks to the app’s runpaths."
+        );
         if !linked {
-            ensure!(
-                !main.dependencies.iter().any(|d| d == install),
-                "Existing {install} reference has no Frameworks runpath"
-            );
             additions.push(direct);
         }
         let dest = frameworks.join(name);
@@ -250,7 +301,7 @@ pub fn validate(
             ensure!(
                 inv.libraries.contains(&relative)
                     && dest.symlink_metadata()?.is_file()
-                    && macho::read(&dest, 6)?.id == image.id,
+                    && macho::read(&dest, 6)?.id.as_deref().and_then(library_name) == Some(name),
                 "Conflicting library {name}. The embedded file was left unchanged."
             );
         }
@@ -266,30 +317,46 @@ pub fn validate(
         } else {
             format!("{action} · {file_name} → {name}")
         });
-        selected.push((lib, dest, image.dependencies, exists));
+        selected.push((lib, dest, image, exists, canonical));
     }
     // Resolve against the whole selection so file-picker order doesn't matter.
-    for (_, _, deps, _) in &selected {
-        for dep in deps {
+    for (_, _, image, _, _) in &selected {
+        for dep in &image.dependencies {
+            if !dep.split('/').any(|s| s == "..")
+                && (dep.starts_with("/usr/lib/") || dep.starts_with("/System/Library/Frameworks/"))
+            {
+                continue;
+            }
+            let relative = embedded_dependency(dep).with_context(|| format!(
+                "Unsupported library dependency {dep}. Rebuild with @loader_path or @rpath references."
+            ))?;
             ensure!(
-                !dep.split('/').any(|p| p == "..")
-                    && (dep.starts_with("/usr/lib/")
-                        || dep.starts_with("/System/Library/Frameworks/")
-                        || dep
-                            .strip_prefix("@rpath/")
-                            .is_some_and(|p| !p.starts_with('/')
-                                && (frameworks.join(p).is_file()
-                                    || selected
-                                        .iter()
-                                        .any(|(_, path, _, _)| *path == frameworks.join(p))))),
-                "Unresolved library dependency {dep}"
+                !dep.starts_with("@rpath/") || main.frameworks || image.frameworks,
+                "No runpath resolves {dep}. Rebuild the library using @loader_path for dependencies in Frameworks."
+            );
+            let dest = frameworks.join(relative);
+            ensure!(
+                dest.is_file() || selected.iter().any(|(_, path, ..)| path == &dest),
+                "Missing embedded dependency {relative}. Include the required library with this selection."
             );
         }
     }
-    for (lib, dest, _, exists) in selected {
+    for (lib, dest, image, exists, canonical) in selected {
         fs::create_dir_all(&frameworks)?;
         let mut out = tempfile::NamedTempFile::new_in(&frameworks)?;
         io::copy(&mut File::open(lib)?, &mut out)?;
+        let resolved = image
+            .dependencies
+            .iter()
+            .map(|dep| {
+                if let Some(name) = legacy_name(dep) {
+                    format!("@loader_path/{name}")
+                } else {
+                    dep.clone()
+                }
+            })
+            .collect::<Vec<_>>();
+        macho::rewrite_names(out.path(), 6, &image, Some(&canonical), &resolved)?;
         out.as_file()
             .set_permissions(fs::Permissions::from_mode(0o755))?;
         if exists {
@@ -299,6 +366,10 @@ pub fn validate(
             out.persist_noclobber(dest)
                 .context("Library name conflict")?;
         }
+    }
+    if links != main.dependencies {
+        macho::rewrite_names(&binary, 2, &main, main.id.as_deref(), &links)?;
+        main.dependencies = links;
     }
     if !additions.is_empty() {
         macho::link_staged_libraries(&binary, &main, &additions)?;
@@ -339,6 +410,10 @@ pub fn pack(root: &Path, ipa: &Path) -> Result<()> {
 mod tests {
     use super::*;
     fn binary(kind: u32) -> Vec<u8> {
+        binary_with_names(kind, "@rpath/Example.dylib", "/usr/lib/libSystem.B.dylib")
+    }
+
+    fn binary_with_names(kind: u32, install: &str, dep: &str) -> Vec<u8> {
         let mut body = vec![0x32u32, 24, 2, 0, 0, 0]
             .into_iter()
             .flat_map(u32::to_le_bytes)
@@ -360,10 +435,10 @@ mod tests {
         };
         if kind == 2 {
             add(0x8000001c, "@executable_path/Frameworks");
-            add(0x80000018, "@rpath/Example.dylib")
+            add(0x80000018, install)
         } else {
-            add(0xd, "@rpath/Example.dylib");
-            add(0xc, "/usr/lib/libSystem.B.dylib")
+            add(0xd, install);
+            add(0xc, dep)
         }
         [
             0xfeedfacfu32,
@@ -380,6 +455,74 @@ mod tests {
         .chain(body)
         .collect()
     }
+    #[test]
+    fn allowed_library_names_remain_inside_frameworks() {
+        for prefix in [
+            "@rpath/",
+            "@loader_path/",
+            "@executable_path/Frameworks/",
+            "/Library/MobileSubstrate/DynamicLibraries/",
+        ] {
+            assert_eq!(
+                library_name(&format!("{prefix}Example.dylib")),
+                Some("Example.dylib")
+            );
+            assert!(library_name(&format!("{prefix}../Example.dylib")).is_none());
+            assert!(embedded_dependency(&format!("{prefix}../Example.dylib")).is_none());
+            assert!(embedded_dependency(&format!("{prefix}/Library/Example.dylib")).is_none());
+        }
+        assert!(library_name("/tmp/Example.dylib").is_none());
+        assert!(embedded_dependency("/tmp/Example.dylib").is_none());
+    }
+
+    #[test]
+    fn library_aliases_and_dependencies_are_rewritten_in_the_staging_tree_only() -> Result<()> {
+        let src = tempfile::tempdir()?;
+        let app = src.path().join("Payload/App.app");
+        let fw = app.join("Frameworks");
+        fs::create_dir_all(&fw)?;
+        let mut info = plist::Dictionary::new();
+        info.insert("CFBundleExecutable".into(), "Example".into());
+        info.insert("CFBundleIdentifier".into(), "org.example.app".into());
+        plist::to_file_binary(app.join("Info.plist"), &info)?;
+        let main = binary_with_names(
+            2,
+            "/Library/MobileSubstrate/DynamicLibraries/Main.dylib",
+            "",
+        );
+        fs::write(app.join("Example"), &main)?;
+        let support = binary_with_names(
+            6,
+            "@loader_path/Support.dylib",
+            "/usr/lib/libSystem.B.dylib",
+        );
+        fs::write(fw.join("Support.dylib"), &support)?;
+        let ipa = src.path().join("original.ipa");
+        pack(src.path(), &ipa)?;
+        let before = fs::read(&ipa)?;
+        let tmp = tempfile::tempdir()?;
+        let inv = unpack(&ipa, tmp.path(), false)?;
+        let lib = src.path().join("Selected.dylib");
+        let bytes = binary_with_names(
+            6,
+            "@executable_path/Frameworks/Main.dylib",
+            "/Library/MobileSubstrate/DynamicLibraries/Support.dylib",
+        );
+        fs::write(&lib, &bytes)?;
+        validate(tmp.path(), &inv, false, std::slice::from_ref(&lib))?;
+        let host = tmp.path().join(&inv.app.path);
+        let image = macho::read(&host.join("Frameworks/Main.dylib"), 6)?;
+        assert_eq!(image.id.as_deref(), Some("@rpath/Main.dylib"));
+        assert_eq!(image.dependencies, ["@loader_path/Support.dylib"]);
+        assert_eq!(
+            macho::read(&host.join("Example"), 2)?.dependencies,
+            ["@executable_path/Frameworks/Main.dylib"]
+        );
+        assert_eq!(fs::read(&ipa)?, before);
+        assert_eq!(fs::read(lib)?, bytes);
+        Ok(())
+    }
+
     #[test]
     fn library_install_name_replaces_only_a_matching_embedded_library() -> Result<()> {
         let src = tempfile::tempdir()?;

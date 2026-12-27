@@ -29,6 +29,57 @@ use crate::util::storage::SideloadingStorage;
 
 pub const ANISETTE_STATE_KEY: &str = "ani_state"; // TODO: Incorporate hash of client info
 
+// Keep the virtual model stable. Resolve only software versions, never a
+// hardware identifier. State remains bound to the exact client profile.
+fn mac_client_info() -> Result<AnisetteClientInfo, Report> {
+    fn version(tool: &str, args: &[&str]) -> Result<String, Report> {
+        let result = std::process::Command::new(tool).args(args).output()?;
+        let text = std::str::from_utf8(&result.stdout)?.trim();
+        if !result.status.success()
+            || text.is_empty()
+            || text.len() > 64
+            || !text.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.')
+        {
+            bail!("Cannot determine macOS software version");
+        }
+        Ok(text.to_owned())
+    }
+    let os = version("/usr/bin/sw_vers", &["-productVersion"])?;
+    let build = version("/usr/bin/sw_vers", &["-buildVersion"])?;
+    let kernel = version("/usr/bin/uname", &["-r"])?;
+    let network = version(
+        "/usr/bin/plutil",
+        &[
+            "-extract",
+            "CFBundleVersion",
+            "raw",
+            "/System/Library/Frameworks/CFNetwork.framework/Resources/Info.plist",
+        ],
+    )?;
+    Ok(AnisetteClientInfo {
+        client_info: format!(
+            "<MacBookPro17,1> <Mac OS X;{os};{build}> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+        ),
+        user_agent: format!("akd/1.0 CFNetwork/{network} Darwin/{kernel}"),
+    })
+}
+
+#[derive(Deserialize)]
+struct SyncResponse {
+    result: String,
+    mid: String,
+    srm: String,
+    adi_pb: String,
+}
+
+fn validated_store(encoded: &str) -> Result<Vec<u8>, Report> {
+    let store = BASE64_STANDARD.decode(encoded)?;
+    if store.is_empty() || store.len() > 1024 * 1024 {
+        bail!("Invalid local authentication state");
+    }
+    Ok(store)
+}
+
 pub struct RemoteV3AnisetteProvider {
     pub state: Option<AnisetteState>,
     url: String,
@@ -74,12 +125,7 @@ impl RemoteV3AnisetteProvider {
             client: Self::build_reqwest_client(None)?,
             websocket_proxy: None,
             advertised_client_info: tokio::sync::OnceCell::new(),
-            client_info_override: Some(AnisetteClientInfo {
-                    client_info:
-                        "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
-                            .to_string(),
-                    user_agent: "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0".to_string(),
-                }),
+            client_info_override: Some(mac_client_info()?),
         })
     }
 
@@ -91,10 +137,7 @@ impl RemoteV3AnisetteProvider {
         use_current_mac_profile: bool,
     ) -> Result<Self, Report> {
         let url = Self::normalize_remote_url(url)?;
-        let client_info_override = use_current_mac_profile.then(|| AnisetteClientInfo {
-            client_info: "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>".into(),
-            user_agent: "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0".into(),
-        });
+        let client_info_override = use_current_mac_profile.then(mac_client_info).transpose()?;
         Ok(Self {
             state: None,
             url,
@@ -184,8 +227,60 @@ impl AnisetteProvider for RemoteV3AnisetteProvider {
         self.fetch_headers(None).await
     }
 
-    async fn resync(&self, sim: &str) -> Result<AnisetteDataResponse, Report> {
-        self.fetch_headers(Some(sim)).await
+    async fn resync(&mut self, sim: &str, gs: &GrandSlam) -> Result<AnisetteDataResponse, Report> {
+        if !self.url.starts_with("http://127.0.0.1:") {
+            return self.fetch_headers(Some(sim)).await;
+        }
+        let mut next = self.state.clone().ok_or_report()?;
+        let response=self.client.post(format!("{}/v3/get_headers",self.url))
+            .header(CONTENT_TYPE,"application/json")
+            .body(serde_json::json!({"sim":sim, "identifier":BASE64_STANDARD.encode(next.keychain_identifier),
+                  "adi_pb":BASE64_STANDARD.encode(next.adi_pb.as_ref().ok_or_report()?)}).to_string())
+            .send().await?.error_for_status()?;
+        let sync = Self::bounded_json::<SyncResponse>(response, 2 * 1024 * 1024).await?;
+        if sync.result != "Synchronize"
+            || [&sync.mid, &sync.srm]
+                .iter()
+                .any(|v| v.is_empty() || v.len() > 65536 || BASE64_STANDARD.decode(v).is_err())
+        {
+            bail!("Invalid local synchronization result");
+        }
+        next.adi_pb = Some(validated_store(&sync.adi_pb)?);
+        let body = plist!(dict {"Header":{}, "Request":{"X-Apple-I-MD-M":sync.mid,"srm":sync.srm}});
+        let mut headers = Self::provisioning_headers(&next).await?;
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/x-xml-plist"));
+        let answer = gs
+            .plist_request(&gs.get_url("midSyncMachine")?, &body, Some(headers), None)
+            .await?;
+        if answer
+            .get("Status")
+            .and_then(plist::Value::as_dictionary)
+            .and_then(|s| s.get("ec"))
+            .and_then(plist::Value::as_signed_integer)
+            != Some(0)
+        {
+            bail!("Apple declined local synchronization");
+        }
+        let routing = answer
+            .get("X-Apple-I-MD-RINFO")
+            .map(|v| {
+                v.as_unsigned_integer()
+                    .or_else(|| v.as_string()?.parse().ok())
+                    .context("Invalid synchronization route")
+            })
+            .transpose()?;
+        let (data, updated) = self.request_headers(&next, None, routing).await?;
+        if !matches!(data, AnisetteDataResponse::Data(_)) {
+            bail!("Authentication refresh failed");
+        }
+        if routing.is_some() {
+            next.adi_pb = Some(updated.ok_or_report()?);
+        }
+        let mut saved = Vec::new();
+        plist::to_writer_xml(&mut saved, &next)?;
+        self.storage.store_data(ANISETTE_STATE_KEY, &saved)?;
+        self.state = Some(next);
+        Ok(data)
     }
 
     async fn get_client_info(&self) -> Result<AnisetteClientInfo, Report> {
@@ -228,8 +323,17 @@ impl RemoteV3AnisetteProvider {
             return Ok(AnisetteDataResponse::NeedsProvisioning);
         };
 
+        Ok(self.request_headers(state, sim, None).await?.0)
+    }
+
+    async fn request_headers(
+        &self,
+        state: &AnisetteState,
+        sim: Option<&str>,
+        routing: Option<u64>,
+    ) -> Result<(AnisetteDataResponse, Option<Vec<u8>>), Report> {
         let Some(adi_pb) = state.adi_pb.as_ref() else {
-            return Ok(AnisetteDataResponse::NeedsProvisioning);
+            return Ok((AnisetteDataResponse::NeedsProvisioning, None));
         };
 
         let client_info = self.get_client_info().await?;
@@ -238,6 +342,9 @@ impl RemoteV3AnisetteProvider {
             "identifier": BASE64_STANDARD.encode(state.keychain_identifier),
             "adi_pb": BASE64_STANDARD.encode(adi_pb),
         });
+        if let Some(route) = routing {
+            body["routing"] = route.into();
+        }
         if let Some(sim) = sim {
             body["sim"] = serde_json::Value::String(sim.to_string());
             body["device_id"] = serde_json::Value::String(state.get_device_id());
@@ -259,6 +366,7 @@ impl RemoteV3AnisetteProvider {
                 machine_id,
                 one_time_password,
                 routing_info,
+                adi_pb: updated,
             } => {
                 for value in [&machine_id, &one_time_password] {
                     if value.len() > 16 * 1024
@@ -271,20 +379,31 @@ impl RemoteV3AnisetteProvider {
                 if routing_info.parse::<u64>().is_err() {
                     bail!("Invalid authentication provider routing information");
                 }
-                Ok(AnisetteDataResponse::Data(AnisetteData {
-                    machine_id,
-                    one_time_password,
-                    routing_info,
-                    _device_description: client_info.client_info.clone(),
-                    device_unique_identifier: state.get_device_id(),
-                    local_user_id: state.local_user_id(),
-                    generated_at: SystemTime::now(),
-                }))
+                let saved = if routing.is_some() {
+                    if routing != routing_info.parse::<u64>().ok() {
+                        bail!("Synchronization route mismatch");
+                    }
+                    Some(validated_store(&updated.ok_or_report()?)?)
+                } else {
+                    None
+                };
+                Ok((
+                    AnisetteDataResponse::Data(AnisetteData {
+                        machine_id,
+                        one_time_password,
+                        routing_info,
+                        _device_description: client_info.client_info.clone(),
+                        device_unique_identifier: state.get_device_id(),
+                        local_user_id: state.local_user_id(),
+                        generated_at: SystemTime::now(),
+                    }),
+                    saved,
+                ))
             }
             AnisetteHeaders::GetHeadersError { message } => {
                 if message.contains("-45061") {
                     warn!("Server says anisette not provisioned");
-                    return Ok(AnisetteDataResponse::IncorrectlyProvisioned);
+                    return Ok((AnisetteDataResponse::IncorrectlyProvisioned, None));
                 }
                 Err(report!("Failed to get anisette headers").attach(message))
             }
@@ -560,5 +679,7 @@ enum AnisetteHeaders {
         one_time_password: String,
         #[serde(rename = "X-Apple-I-MD-RINFO")]
         routing_info: String,
+        #[serde(default)]
+        adi_pb: Option<String>,
     },
 }

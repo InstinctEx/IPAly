@@ -16,17 +16,17 @@ final class Workbench: ObservableObject {
     @Published private(set) var accountLocked = false
     @Published var registration: ProvisionRequest?
     @Published var teamID = "" { didSet { if teamID != oldValue && useAccount { invalidateProfiles() } } }
-    @Published var useAccount = true { didSet { if useAccount != oldValue { invalidateProfiles() } } }
+    @Published var useAccount = true { didSet { if useAccount != oldValue { invalidateProfiles(); resetOverrides(); renew = false } } }
     @Published var managed = false
     @Published var renew = false
-    @Published var file: URL? { didSet { invalidateProfiles() } }
+    @Published var file: URL? { didSet { invalidateProfiles(); renew = false; resetOverrides() } }
     @Published var inventory: Inspection?
     @Published var policy = Policy.main { didSet { if policy != oldValue && useAccount { invalidateProfiles() } } }
     @Published var deviceID = "" { didSet { if deviceID != oldValue && useAccount && !useMac { invalidateProfiles() } } }
     @Published var devices = [Device]()
     @Published var useMac = false {
         didSet {
-            if useMac != oldValue { invalidateProfiles(); remember = false; wifiRefresh = false }
+            if useMac != oldValue { invalidateProfiles(); remember = false; wifiRefresh = false; renew = false; matchInstalled = false }
         }
     }
     var macAvailable: Bool {
@@ -49,7 +49,35 @@ final class Workbench: ObservableObject {
     @Published var recipes = [Recipe]()
     @Published var openAfterInstall = true
     @Published var matchInstalled = false { didSet { if matchInstalled != oldValue { invalidateProfiles() } } }
-    @Published var adapt = true { didSet { if adapt != oldValue && useAccount { invalidateProfiles() } } }
+    @Published var adapt = true { didSet { if adapt != oldValue && useAccount { invalidateProfiles(); resetOverrides() } } }
+    @Published var provisionGroups = false { didSet { if provisionGroups != oldValue { invalidateProfiles() } } }
+    @Published var bundleSuffix = "" { didSet { if bundleSuffix != oldValue { invalidateProfiles() } } }
+    @Published var customName = "" { didSet { if customName != oldValue { invalidateProfiles() } } }
+    @Published var allowDebugging = false { didSet { if allowDebugging != oldValue { invalidateProfiles() } } }
+    private func resetOverrides() {
+        bundleSuffix = ""
+        customName = ""
+        allowDebugging = false
+        provisionGroups = false
+        matchInstalled = false
+    }
+    var selectedSuffix: String {
+        guard useAccount && adapt && !matchInstalled else { return "" }
+        return bundleSuffix.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    private var overrideArgs: [String] {
+        guard useAccount && adapt else { return [] }
+        let name = customName.trimmingCharacters(in: .whitespacesAndNewlines)
+        var args: [String] = []
+        if !selectedSuffix.isEmpty { args += ["--bundle-suffix", selectedSuffix] }
+        if !name.isEmpty { args += ["--display-name", name] }
+        if allowDebugging { args.append("--allow-debugging") }
+        return args
+    }
+    var targetIDs: [String] {
+        guard let base = expectedIDs.first, !selectedSuffix.isEmpty else { return expectedIDs }
+        return expectedIDs.map { base + "." + selectedSuffix + $0.dropFirst(base.count) }
+    }
     @Published var requestLogin = false
     @Published var usbIssue = ""
     var destinationChosen = false
@@ -75,13 +103,12 @@ final class Workbench: ObservableObject {
         inventory != nil && !identity.isEmpty && !profiles.isEmpty && (!useAccount || managed)
     }
 
-    private func invalidateProfiles() {
+    func invalidateProfiles() {
         if managed { identity = "" }
         managed = false
         preparedInputDigest = nil
         preparedBundleID = nil
         personalCopy = false
-        renew = false
         profiles = []
         registration = nil
     }
@@ -124,8 +151,9 @@ final class Workbench: ObservableObject {
         if !configured && !readyForRegistration { return "Check the app and extension IDs." }
         if primaryAction == .export { return "Choose where to save your signed IPA." }
         if matchInstalled && useAccount && adapt && !useMac { return "Update the installed team-suffixed ID only." }
+        if !selectedSuffix.isEmpty { return "Separate copy · " + (targetIDs.first ?? selectedSuffix) }
         if sharesProfile { return "One App ID. Some extensions may not work." }
-        return useMac ? "Existing apps stay in place." : "You’ll review any matching app before updating."
+        return useMac ? "You’ll confirm before replacing a matching Mac app." : "You’ll review any matching app before updating."
     }
 
     var canStart: Bool {
@@ -155,14 +183,7 @@ final class Workbench: ObservableObject {
     }
 
     private func proceed(_ action: SigningAction) async throws {
-        guard let inventory else { return }
-        if action == .macInstall {
-            let name = (inventory.inventory.app.path as NSString).lastPathComponent
-            let target = URL(fileURLWithPath: "/Applications/iOS").appendingPathComponent(name)
-            if FileManager.default.fileExists(atPath: target.path) {
-                throw Failure("An app named \(name) already exists in /Applications/iOS. It was left unchanged.")
-            }
-        }
+        guard inventory != nil else { return }
         if action == .install {
             guard let phone = device else { throw Failure("Reconnect your iPhone.") }
             activity = "Checking connection. Tap Trust on your iPhone if asked."
@@ -184,7 +205,7 @@ final class Workbench: ObservableObject {
     }
 
     func setAccount(_ event: AccountEvent, newLogin: Bool = false) {
-        if (newLogin || event.expired == true || event.email != account?.email || event.event != "ready") && useAccount { invalidateProfiles() }
+        if (newLogin || event.expired == true || event.email != account?.email || event.event != "ready") && useAccount { invalidateProfiles(); renew = false }
         accountLocked = event.event == "locked"
         account = event.event == "ready" ? event : nil
         let teams = account?.teams ?? []
@@ -197,6 +218,7 @@ final class Workbench: ObservableObject {
         perform("Signing out…") { [self] in
             try await cli.run(["account", "logout"])
             account = nil
+            renew = false
             teamID = ""
             invalidateProfiles()
             message = "Signed out on this Mac."
@@ -207,6 +229,8 @@ final class Workbench: ObservableObject {
         guard let file else { return [] }
         var args = [file.path, "--team", teamID, "--mode", policy.mode]
         if adapt { args.append("--adapt") }
+        if useAccount && adapt && provisionGroups { args.append("--provision-groups") }
+        args += overrideArgs
         if action == .install {
             args.append("--for-install")
             if matchInstalled && adapt { args.append("--match-installed") }
@@ -223,13 +247,13 @@ final class Workbench: ObservableObject {
         activity = "Checking signing options…"
         let plan: AccountPlan = try await cli.read(["account", "resolve"] + args)
         let matching = args.contains("--match-installed")
-        guard matching ? (plan.installed_build != nil && plan.personal) : plan.ids == expectedIDs,
+        guard matching ? (plan.installed_build != nil && plan.personal) : plan.ids == targetIDs,
               plan.source_ids == expectedIDs, plan.ids.count == expectedIDs.count,
-              (!sharesProfile || plan.personal), plan.personal ? adapt : plan.ids == expectedIDs else {
+              (!sharesProfile || plan.personal), plan.personal ? adapt : plan.ids == targetIDs else {
             throw Failure("App IDs changed. Open the IPA again.")
         }
         guard !cancelled, registrationArgs(action) == args else { return }
-        if plan.other_copy || plan.changesAccount || plan.installed_build != nil {
+        if plan.requiresReview || plan.other_copy || plan.changesAccount || plan.installed_build != nil {
             registration = ProvisionRequest(plan: plan, arguments: args, teamID: teamID, action: action)
         } else if let result = plan.credentials {
             try await useProfiles(result, plan: plan, for: action)
@@ -280,6 +304,11 @@ final class Workbench: ObservableObject {
             catch { if !cancelled { problem = error.localizedDescription } }
             if cancelled { registration = nil; message = "Cancelled." }
         }
+    }
+
+    private func readyForTransfer() -> Bool {
+        canCancel = false
+        return !cancelled
     }
 
     func cancel() {
@@ -408,6 +437,7 @@ final class Workbench: ObservableObject {
     private func checkSigning(_ action: SigningAction, updateFrom: String? = nil, allowLoginReset: Bool = false) async throws {
         guard let file, configured, action == .export || action == primaryAction else { return }
         var args = [file.path, "--identity", identity, "--mode", policy.mode]
+        args += overrideArgs
         if personalCopy {
             args += ["--personal-team", teamID]
             if action == .install && matchInstalled && adapt { args.append("--match-installed") }
@@ -455,7 +485,30 @@ final class Workbench: ObservableObject {
             if allowLoginReset { command.append("--allow-login-reset") }
         }
         activity = exporting ? "Signing and exporting…" : updateFrom != nil ? "Updating on \(destinationLabel)…" : "Signing and installing on \(destinationLabel)…"
-        let receipt: Receipt = try await cli.read(command)
+        if action == .macInstall, let bundle = inventory?.inventory.app {
+            var name = (bundle.path as NSString).lastPathComponent
+            if !selectedSuffix.isEmpty {
+                name = (name as NSString).deletingPathExtension + "-" + selectedSuffix + ".app"
+            }
+            let target = MacWrapper.root.appendingPathComponent(name)
+            if FileManager.default.fileExists(atPath: target.path) {
+                let old: MacWrapper = try await cli.read(["mac-review", name])
+                guard old.bundle_id == summary.bundle_id, old.team == summary.team else {
+                    throw Failure("A different app or team owns this Mac destination. Nothing was replaced.")
+                }
+                try old.requireClosed()
+                let alert = NSAlert()
+                alert.messageText = "Replace " + name + "?"
+                alert.informativeText = old.bundle_id + " · Installed build " + old.build + " · Selected build " + (bundle.info.build ?? "Unknown") + ". This replaces the installed app bundle. Keep a backup of important data."
+                alert.addButton(withTitle: "Cancel")
+                alert.addButton(withTitle: "Replace").hasDestructiveAction = true
+                guard alert.runModal() == .alertSecondButtonReturn else { message = "Cancelled."; return }
+                command += ["--replace-mac",old.digest]
+            }
+        }
+        canCancel = action == .install
+        let receipt: Receipt = try await cli.read(command, confirmTransfer: { [weak self] in self?.readyForTransfer() == true }) { [weak self] status in self?.activity = status }
+        canCancel = false
         message = (exporting ? "Exported. " : updateFrom != nil ? "Updated. " : "Installed. ") + receipt.summary
         problem = receipt.warning ?? ""
         if let destination { exportedIPA = destination }
@@ -474,7 +527,9 @@ final class Workbench: ObservableObject {
                 try await cli.run(["forget", item.key])
                 message = "Refresh data removed."
             } else {
-                let receipt: Receipt = try await cli.read(["refresh", item.key] + renew.flatMap { ["--profile", $0.path] })
+                canCancel = true
+                let receipt: Receipt = try await cli.read(["refresh", item.key] + renew.flatMap { ["--profile", $0.path] }, confirmTransfer: { [weak self] in self?.readyForTransfer() == true }) { [weak self] status in self?.activity = status }
+                canCancel = false
                 message = "Refreshed. " + receipt.summary
                 problem = receipt.warning ?? ""
             }
@@ -483,3 +538,16 @@ final class Workbench: ObservableObject {
     }
 }
 
+
+
+struct MacWrapper: Decodable, Identifiable, Sendable {
+    let name, bundle_id, build, team, digest: String
+    static let root = URL(fileURLWithPath: "/Applications/iOS", isDirectory: true)
+    var id: String { digest }
+    var url: URL { Self.root.appendingPathComponent(name) }
+    @MainActor func requireClosed() throws {
+        if !NSRunningApplication.runningApplications(withBundleIdentifier: bundle_id).isEmpty {
+            throw Failure("Quit the installed app before continuing.")
+        }
+    }
+}

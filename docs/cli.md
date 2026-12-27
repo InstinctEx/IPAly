@@ -65,3 +65,10 @@ Separate profiles lists all three IDs and estimates 0–3 new registrations. Exi
 The inspector expects one Payload/*.app and recognizes direct `PlugIns/*.appex` and `Extensions/*.appex` bundles. It reads XML and binary Info.plist files and inventories embedded code by path. It checks ZIP header consistency, overlap, duplicates, unsafe paths and normalized path conflicts. Encrypted entries and symlinks are rejected. Only selected metadata is decompressed. A successful preview does not validate every payload byte.
 
 Limits include 50,000 ZIP entries, 75,000 paths including directories, 256 extension and nested app bundles, 1 MiB per decoded plist and 8 MiB total decoded metadata. Large or unusual legitimate packages may be rejected. ZIP and plist versions are pinned because the streaming checks use unstable APIs. Review these checks on upgrades.
+
+## Review and maintenance
+
+- Use `account certificates --team TEAM` and `account app-ids --team TEAM` to inspect resources locally. Keep the JSON private. Revocation requires `account revoke-certificate --team TEAM --serial SERIAL --confirm DIGEST` using the certificate review. Revocation can disable every app relying on that certificate.
+- With adapted account signing, `--provision-groups` requests review of the matching group. Keep `--bundle-suffix`, `--display-name` and `--allow-debugging` consistent between review and execution when used.
+- `installed-apps DEVICE` lists development apps. `mac-apps` lists recognized wrappers and `mac-review NAME` returns the replacement digest for `install --mac --replace-mac DIGEST`. Confirm the intended destination before replacing anything.
+- `schedule status` reports the last check and whether repair is needed. Use `schedule repair` from the intended permanent location. `schedule retry` requests another check of an enabled job and may refresh eligible apps.

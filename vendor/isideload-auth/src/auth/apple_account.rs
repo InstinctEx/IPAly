@@ -388,7 +388,7 @@ impl AppleAccount {
             debug!("Anisette resync required (hsc 434); syncing then retrying init");
             let fresh_anisette = self
                 .anisette_generator
-                .resync(&sim)
+                .resync(&sim, &self.grandslam_client)
                 .await
                 .context("Anisette resync failed")?;
             let fresh_cpd = fresh_anisette.get_client_provided_data();

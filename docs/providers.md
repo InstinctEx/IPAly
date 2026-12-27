@@ -23,3 +23,9 @@ The secondary iLoader endpoint returned HTTP 530, Lill q HTTP 404, and SideStore
 The checks used standard TLS validation, V3 metadata, and a fresh virtual identity with a reserved synthetic address for the first Apple challenge. The remote provider receives the connection IP address, virtual identity, provisioning messages and ADI state. The app directs account credentials and verification to Apple and saves developer sessions in Keychain. The selected provider stays with the session for future renewal. No provider is tried automatically after a failure.
 
 This is a point-in-time comparison from one connection. It covers the app’s request flow and the public endpoint’s observed behavior. Private server code, retention policies and operational security remain unverified. Choose Local (private) to generate ADI data on this Mac.
+
+## Local resynchronization
+
+Local and the Mac presets derive client and user-agent versions from macOS, Darwin and CFNetwork. The virtual model remains fixed. The device identifier belongs to the provider’s virtual identity. Local synchronization handles Apple’s challenge through CoreADI and retains updated routing and virtual state after a successful exchange. See the [Anisette protocol reference](https://github.com/Dadoum/apple-crates/blob/main/grandslam/src/grandslam/anisette.rs).
+
+The packaged helper reached the expected initial challenge (`-20970`) with fresh synthetic identities on both Local and StikStore. The earlier `-29004` rejection did not recur at that step. This comparison cannot establish why a real login failed or prove a complete login or live resynchronization. Protocol tests use simulated state.

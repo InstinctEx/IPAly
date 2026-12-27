@@ -13,6 +13,11 @@ use tempfile::{NamedTempFile, TempDir};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Options {
+    #[serde(
+        default,
+        skip_serializing_if = "crate::customize::Customization::is_default"
+    )]
+    pub customization: crate::customize::Customization,
     pub identity: String,
     pub device: Option<String>,
     #[serde(default)]
@@ -62,6 +67,7 @@ pub(crate) struct Stage {
     pub(crate) inputs: Inputs,
     pub(crate) source_digest: String,
     pub(crate) review: Review,
+    source_id: Option<String>,
     app: PathBuf,
     prep: u128,
 }
@@ -173,6 +179,7 @@ pub(crate) fn stage_with_renewal(
         &opt.remove_paths,
         opt.personal_team.as_deref(),
     )?;
+    let input_digest = opt.customization.bind(input_digest)?;
     let source_digest = hash_json(&(opt, hash, libs))?;
     let mut inv = package::unpack(&inputs.ipa, tmp.path(), opt.remove_extensions)?;
     ensure!(
@@ -193,6 +200,12 @@ pub(crate) fn stage_with_renewal(
         &opt.remove_paths,
     )?;
     package::validate(tmp.path(), &inv, opt.remove_extensions, &inputs.libraries)?;
+    let source_id = inv.app.info.bundle_id.clone();
+    ensure!(
+        opt.customization.suffix.is_none() || opt.personal_team.is_none() || opt.original_id,
+        "Choose a custom suffix or the installed team suffix"
+    );
+    crate::customize::apply(tmp.path(), &mut inv, &opt.customization)?;
     if let Some(team) = &opt.personal_team {
         if opt.original_id {
             crate::portal::validate_bundle_ids(&crate::account::ids(&inv, true)?)?;
@@ -235,12 +248,15 @@ pub(crate) fn stage_with_renewal(
         sign::Signing {
             separate: opt.separate,
             personal_team: opt.personal_team.as_deref(),
+            debug: opt.customization.debug,
+            source_id: source_id.as_deref(),
             previous: None,
         },
     )?;
     let bundle_id = inv.app.info.bundle_id.context("Missing bundle ID")?;
     let digest = hash_json(&(&source_digest, profiles, &summary))?;
     Ok(Stage {
+        source_id,
         inputs,
         app,
         _tmp: tmp,
@@ -282,7 +298,7 @@ pub(crate) fn publish(source: &Path, out: &Path) -> Result<()> {
 #[derive(Clone, Copy)]
 pub enum Destination<'a> {
     Export(&'a Path),
-    Mac,
+    Mac(Option<&'a str>),
     Phone(Option<&'a str>, bool),
 }
 
@@ -292,7 +308,7 @@ pub fn execute(
     destination: Destination<'_>,
     remember: bool,
 ) -> Result<Receipt> {
-    if matches!(destination, Destination::Mac) {
+    if matches!(destination, Destination::Mac(_)) {
         ensure!(
             !remember && !inputs.options.wifi_refresh && !inputs.options.auto_renew,
             "Refresh is available only for iPhone"
@@ -353,6 +369,8 @@ pub(crate) fn finish(
         sign::Signing {
             separate: opt.separate,
             personal_team: opt.personal_team.as_deref(),
+            debug: opt.customization.debug,
+            source_id: s.source_id.as_deref(),
             previous: previous.as_ref().map(|(storage, allow)| (storage, *allow)),
         },
     )?;
@@ -361,7 +379,7 @@ pub(crate) fn finish(
         "Profile changed"
     );
     let archive = s._tmp.path().join("signed.ipa");
-    if !matches!(destination, Destination::Mac) {
+    if !matches!(destination, Destination::Mac(_)) {
         package::pack(s._tmp.path(), &archive)?;
     }
     let signing_ms = start.elapsed().as_millis();
@@ -369,8 +387,15 @@ pub(crate) fn finish(
     let mut installed_app = None;
     match destination {
         Destination::Export(path) => publish(&archive, path)?,
-        Destination::Mac => installed_app = Some(crate::mac_target::install(&s.app)?),
+        Destination::Mac(replace) => {
+            installed_app = Some(crate::mac_target::install(
+                &s.app,
+                replace,
+                opt.customization.suffix.as_deref(),
+            )?)
+        }
         Destination::Phone(update_from, _) => {
+            usb::confirm_transfer()?;
             crate::refresh::pause(&s)?;
             usb::install(
                 opt.device.as_deref().context("Missing device")?,

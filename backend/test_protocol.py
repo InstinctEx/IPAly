@@ -26,6 +26,15 @@ class FakeEngine:
     def provisioned(self):
         return self.state == b"synthetic state"
 
+    def synchronize(self, challenge):
+        assert challenge == b"synthetic challenge"
+        return {"result":"Synchronize", "mid":encode(b"machine"), "srm":encode(b"response"),
+                "adi_pb":encode(b"synthetic state")}
+
+    def update_routing(self, routing):
+        assert routing == 42
+        return b"updated state"
+
     def headers(self):
         return {"result": "Headers", "X-Apple-I-MD": encode(b"synthetic otp"),
                 "X-Apple-I-MD-M": encode(b"synthetic machine"), "X-Apple-I-MD-RINFO": "42"}
@@ -59,7 +68,16 @@ class ProtocolTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(headers["X-Apple-I-MD"], encode(b"synthetic otp"))
             self.assertEqual(headers["X-Apple-I-MD-RINFO"], "42")
             response = await client.post("/private/v3/get_headers", json={"identifier": identifier, "adi_pb": encode(b"synthetic state"), "sim": encode(b"synthetic challenge")})
-            self.assertEqual((await response.json())["result"], "GetHeadersError")
+            sync = await response.json()
+            self.assertEqual(sync["result"], "Synchronize")
+            self.assertEqual(sync["srm"], encode(b"response"))
+            body = {"identifier":identifier, "adi_pb":sync["adi_pb"]}
+            routed = await client.post("/private/v3/get_headers", json={**body, "routing":42})
+            self.assertEqual((await routed.json())["adi_pb"], encode(b"updated state"))
+            for fields in ({"sim":"invalid!"}, {"sim":""}, {"routing":-1}, {"routing":True},
+                           {"sim":encode(b"synthetic challenge"),"routing":42}):
+                failed = await client.post("/private/v3/get_headers", json={**body, **fields})
+                self.assertEqual((await failed.json())["result"], "GetHeadersError")
 
     def test_unrecognized_runtime_bytes_are_rejected(self):
         self.assertFalse(valid_library(b"synthetic"))
@@ -83,6 +101,10 @@ class ProtocolTest(unittest.IsolatedAsyncioTestCase):
         fake.stubs.files.update({STORE_DIR + "adi-000001F5.pb": bytearray(b"state"),
                                  STORE_DIR + "adi.pb": bytearray(b"legacy")})
         saved = engine.finish(1, b"ptm", b"tk", 42)
+        fake.synchronize.return_value = SimpleNamespace(ok=True, outputs={"mid":b"machine", "srm":b"response"})
+        self.assertEqual(engine.synchronize(b"sim")["adi_pb"],encode(saved))
+        fake.synchronize.assert_called_once_with(-2, b"sim")
+        self.assertEqual(json.loads(engine.update_routing(44))["routing"],44)
         fake.stubs.files.clear()
         MacEngine(Path("synthetic"), key, saved)
         self.assertEqual(fake.stubs.files, {STORE_DIR + "adi-000001F5.pb": bytearray(b"state")})

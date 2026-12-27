@@ -73,16 +73,7 @@ struct LibrarySheet: View {
             Text("Saved apps").font(.title.bold())
             Text("Reconnect your original device. Choose replacement profiles below for a manual update.")
                 .foregroundStyle(.secondary)
-            HStack {
-                Text("Hourly background refresh").font(.headline)
-                Spacer()
-                if let scheduled = model.scheduled {
-                    Button(scheduled ? "Disable" : "Enable") {
-                        dismiss()
-                        model.schedule(!scheduled)
-                    }
-                } else { Text("Status unavailable") }
-            }
+            ScheduledStatus(model: model)
             Text("Within 48 hours of expiry, opted-in apps can renew their existing profiles using your Apple Account. Connect via USB or authorized Wi-Fi. Apps using local profiles need a newer matching profile.")
                 .font(.caption).foregroundStyle(.secondary)
             if model.recipes.isEmpty {
@@ -106,7 +97,7 @@ struct LibrarySheet: View {
                 Inputs(title: "Replacement profiles · main first", ext: "mobileprovision", urls: $renewed, model: model)
             }
             HStack { Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.cancelAction) }
-        }.frame(width: 480, height: 485).padding(24)
+        }.frame(width: 480, height: 550).padding(24)
         .alert(forget ? "Delete local refresh data?" : "Sign and reinstall?", isPresented: Binding(get: { selected != nil }, set: { if !$0 { selected = nil } }), presenting: selected) { item in
             Button(forget ? "Forget" : "Refresh", role: forget ? .destructive : nil) {
                 dismiss()
@@ -188,10 +179,25 @@ struct SigningSettings: View {
                         Inputs(title: "Profiles · main first", ext: "mobileprovision", urls: $model.profiles, model: model)
                     }
                 }
+                if model.useAccount && model.adapt {
+                    DisclosureGroup("App identity and debugging") {
+                        if !model.matchInstalled {
+                            TextField("Bundle ID suffix", text: $model.bundleSuffix, prompt: Text("Optional"))
+                            if !model.selectedSuffix.isEmpty {
+                                Text("Separate copy · " + (model.targetIDs.first ?? "Choose an IPA")).font(.caption)
+                            }
+                        }
+                        TextField("Display name", text: $model.customName, prompt: Text("Original name"))
+                        Toggle("Allow debugger attachment", isOn: $model.allowDebugging)
+                        Text("Use only with trusted development builds. A suffix creates a separate app with its own data. These choices reset with the next IPA.").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
                 Section("Installation") {
                     if model.useMac {
+                        MacInstallations()
                         Toggle("Open after install", isOn: $model.openAfterInstall)
                     } else {
+                        InstalledAppsButton(model: model)
                         Toggle("Save inputs for refresh", isOn: $model.remember)
                         if model.remember {
                             Toggle("Allow paired Wi-Fi for refresh", isOn: $model.wifiRefresh)
@@ -210,6 +216,56 @@ struct SigningSettings: View {
         }.frame(width: 470, height: 520)
         .sheet(isPresented: $signIn) {
             SignInSheet(initialProvider: model.account?.provider) { model.setAccount($0, newLogin: true) }
+        }
+    }
+}
+
+private struct MacInstallations: View {
+    @LocalState private var choices: [MacWrapper] = []
+    @LocalState private var selected: MacWrapper?
+    @LocalState private var problem = ""
+    @LocalState private var busy = false
+    var body: some View {
+        VStack(alignment: .leading) {
+            Button("Manage installed Mac apps…") {
+                busy = true
+                Task {
+                    defer { busy = false }
+                    do {
+                        choices = try await Bridge().read(["mac-apps"])
+                        problem = choices.isEmpty ? "No supported IPAly wrappers found." : ""
+                    } catch { problem = error.localizedDescription }
+                }
+            }.disabled(busy)
+            ForEach(choices) { app in
+                HStack {
+                    VStack(alignment:.leading) {
+                        Text(app.name).lineLimit(1)
+                        Text(app.bundle_id + " · " + app.build).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Move to Trash…",role:.destructive) { selected = app }.disabled(busy)
+                }
+            }
+            if !problem.isEmpty { Text(problem).font(.caption) }
+        }.alert("Move installed app to Trash?", isPresented: Binding(get:{selected != nil}, set:{ if !$0 {selected = nil} }), presenting:selected) { app in
+            Button("Cancel", role:.cancel) {}
+            Button("Move to Trash", role:.destructive) {
+                busy = true
+                Task {
+                    defer {busy = false}
+                    do {
+                        let current: MacWrapper = try await Bridge().read(["mac-review",app.name])
+                        guard current.digest == app.digest else { throw Failure("The installed app changed. Review it again.") }
+                        try app.requireClosed()
+                        try FileManager.default.trashItem(at: app.url, resultingItemURL:nil)
+                        choices.removeAll { $0.id == app.id }
+                        problem = "Moved " + app.name + " to Trash."
+                    } catch { problem = error.localizedDescription }
+                }
+            }
+        } message: { app in
+            Text(app.url.path + " · " + app.bundle_id + ". The source IPA and iPhone apps stay in place.")
         }
     }
 }

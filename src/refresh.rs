@@ -245,72 +245,104 @@ fn newer(r: &Recipe) -> Result<PathBuf> {
     }
     best.context("Renew the development profile in Xcode")
 }
+// Keep only aggregate outcomes. Never persist raw helper errors, account
+// details, app identifiers, device names or provisioning metadata here.
+#[derive(Serialize, Deserialize, Debug, Default, PartialEq, Eq)]
+struct CheckSummary {
+    checked_at: u64,
+    refreshed: usize,
+    disconnected: usize,
+    failed: usize,
+    paused: usize,
+}
+
+const LAST_CHECK: &str = ".last-check.json";
+fn write_summary(dir: &Path, summary: &CheckSummary) -> Result<()> {
+    let file = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(&file, summary)?;
+    file.as_file().sync_all()?;
+    file.persist(dir.join(LAST_CHECK))?;
+    Ok(())
+}
+
 pub fn check_due() -> Result<()> {
     let _guard = lock()?;
-    let deadline = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64 + 48 * 3600;
-
-    let mut attention = false;
-    for r in list()?
-        .into_iter()
-        .filter(|r| !r.paused && r.expires <= deadline)
-    {
-        if !usb::reachable(&r.device, r.options.wifi_refresh)? {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let mut summary = CheckSummary {
+        checked_at: now,
+        ..CheckSummary::default()
+    };
+    let deadline = now as i64 + 48 * 3600;
+    let recipes = match list() {
+        Ok(recipes) => recipes,
+        Err(error) => {
+            summary.failed += 1;
+            write_summary(&root()?, &summary)?;
+            return Err(error);
+        }
+    };
+    for r in recipes {
+        if r.paused {
+            summary.paused += 1;
             continue;
+        }
+        if r.expires > deadline {
+            continue;
+        }
+        match usb::reachable(&r.device, r.options.wifi_refresh) {
+            Ok(false) => {
+                summary.disconnected += 1;
+                continue;
+            }
+            Err(_) => {
+                summary.failed += 1;
+                continue;
+            }
+            Ok(true) => {}
         }
         let result = if r.options.auto_renew {
             renew(r, vec![], true)
         } else {
             newer(&r).and_then(|p| renew(r, vec![p], true))
         };
-        if result.is_err() {
-            attention = true;
+        match result {
+            Ok(receipt) if receipt.warning.is_none() => summary.refreshed += 1,
+            _ => summary.failed += 1,
         }
     }
-    if attention {
-        let _=Command::new("/usr/bin/osascript").args(["-e",r#"display notification "Check your Apple sign-in, device and profiles." with title "IPAly needs attention""#]).status();
-        anyhow::bail!("One or more refreshes require attention")
-    }
+    write_summary(&root()?, &summary)?;
+    ensure!(
+        summary.failed == 0,
+        "One or more refreshes require attention. Review Saved apps."
+    );
     Ok(())
 }
 
-const LABEL: &str = "local.sideloader.ipa-inspect.refresh";
-fn launchctl(args: &[&str]) -> Result<bool> {
-    Ok(Command::new("/bin/launchctl")
-        .args(args)
-        .output()?
-        .status
-        .success())
+#[derive(Serialize)]
+pub struct Schedule {
+    enabled: bool,
+    needs_repair: bool,
+    last: Option<CheckSummary>,
 }
 
-pub fn schedule(action: &str) -> Result<bool> {
-    let dir = home()?.join("Library/LaunchAgents");
-    let file = dir.join(format!("{LABEL}.plist"));
-    let uid = Command::new("/usr/bin/id").arg("-u").output()?;
-    let gui = format!("gui/{}", std::str::from_utf8(&uid.stdout)?.trim());
-    let service = format!("{gui}/{LABEL}");
-    let running = launchctl(&["print", &service])?;
-    match action {
-        "status" => return Ok(running),
-        "disable" => {
-            if running {
-                ensure!(
-                    launchctl(&["bootout", &service])?,
-                    "Cannot stop background checks"
-                );
-            }
-            if file.exists() {
-                fs::remove_file(file)?;
-            }
-            return Ok(false);
-        }
-        "enable" => {}
-        _ => anyhow::bail!("Expected enable, disable or status"),
+fn points_here(file: &Path, program: &Path) -> bool {
+    if !file
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= 65536)
+    {
+        return false;
     }
-    if running {
-        return Ok(true);
-    }
-    fs::create_dir_all(&dir)?;
-    let program = std::env::current_exe()?;
+    let Ok(dict) = plist::from_file::<_, plist::Dictionary>(file) else {
+        return false;
+    };
+    dict.get("Label").and_then(plist::Value::as_string) == Some(LABEL)
+        && dict.get("StartInterval").and_then(plist::Value::as_unsigned_integer) == Some(3600)
+        && dict.get("RunAtLoad").and_then(plist::Value::as_boolean) == Some(true)
+        && dict.get("ProgramArguments").and_then(plist::Value::as_array).is_some_and(|args|
+            matches!(args.as_slice(), [plist::Value::String(path), plist::Value::String(action)] if action=="check-due" && Path::new(path) == program && program.is_file()))
+}
+
+fn job_data(program: &Path) -> Result<plist::Dictionary> {
     let mut job = plist::Dictionary::new();
     job.insert("Label".into(), LABEL.into());
     job.insert(
@@ -322,22 +354,137 @@ pub fn schedule(action: &str) -> Result<bool> {
     );
     job.insert("StartInterval".into(), 3600i64.into());
     job.insert("RunAtLoad".into(), true.into());
+    Ok(job)
+}
+
+const LABEL: &str = "local.sideloader.ipa-inspect.refresh";
+fn launchctl(args: &[&str]) -> Result<bool> {
+    Ok(Command::new("/bin/launchctl")
+        .args(args)
+        .output()?
+        .status
+        .success())
+}
+
+pub fn schedule(action: &str) -> Result<Schedule> {
+    let dir = home()?.join("Library/LaunchAgents");
+    let file = dir.join(format!("{LABEL}.plist"));
+    let uid = Command::new("/usr/bin/id").arg("-u").output()?;
+    let gui = format!("gui/{}", std::str::from_utf8(&uid.stdout)?.trim());
+    let service = format!("{gui}/{LABEL}");
+    let running = launchctl(&["print", &service])?;
+    let program = std::env::current_exe()?;
+    let enabled = running && points_here(&file, &program);
+    let status = Schedule {
+        enabled,
+        needs_repair: !enabled && (running || file.exists()),
+        last: fs::read(root()?.join(LAST_CHECK))
+            .ok()
+            .and_then(|data| serde_json::from_slice(&data).ok()),
+    };
+    match action {
+        "status" => return Ok(status),
+        "retry" => {
+            // Kick only a healthy, previously authorized job. No -k flag:
+            // a wake or USB reconnect must never interrupt a running transfer.
+            if enabled && lock().is_ok() {
+                ensure!(
+                    launchctl(&["kickstart", &service])?,
+                    "Could not start background checks"
+                );
+            }
+            return Ok(status);
+        }
+        "enable" | "repair" if enabled => return Ok(status),
+        "enable" => ensure!(
+            !status.needs_repair,
+            "Use Repair to update the background helper path"
+        ),
+        "repair" => ensure!(status.needs_repair, "No existing schedule to repair"),
+        "disable" => {}
+        _ => anyhow::bail!("Expected enable, disable, repair, retry or status"),
+    }
+    // Never unload a LaunchAgent while it is transferring an app.
+    let guard = lock()?;
+    if running {
+        ensure!(
+            launchctl(&["bootout", &service])?,
+            "Cannot stop background checks"
+        );
+    }
+    if action == "disable" {
+        if file.exists() {
+            fs::remove_file(file)?;
+        }
+        return Ok(Schedule {
+            enabled: false,
+            needs_repair: false,
+            ..status
+        });
+    }
+    fs::create_dir_all(&dir)?;
+    let job = job_data(&program)?;
     let temp = tempfile::NamedTempFile::new_in(&dir)?;
     plist::to_writer_xml(&temp, &job)?;
     temp.persist(&file)?;
+    drop(guard);
     if !launchctl(&[
         "bootstrap",
         &gui,
         file.to_str().context("Unsupported LaunchAgent path")?,
     ])? {
-        fs::remove_file(file)?;
+        if action == "enable" {
+            fs::remove_file(file)?;
+        }
         anyhow::bail!("Cannot enable checks. Check Login Items & Extensions in System Settings")
     }
-    Ok(true)
+    Ok(Schedule {
+        enabled: true,
+        needs_repair: false,
+        ..status
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn detect_moved_or_missing_background_helper() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("job.plist");
+        let binary = dir.path().join("helper");
+        let old = dir.path().join("old");
+        std::fs::write(&binary, b"fixture")?;
+        assert!(!super::points_here(&file, &binary));
+        plist::to_file_xml(&file, &super::job_data(&old)?)?;
+        assert!(!super::points_here(&file, &binary));
+        plist::to_file_xml(&file, &super::job_data(&binary)?)?;
+        assert!(super::points_here(&file, &binary));
+        std::fs::remove_file(binary.clone())?;
+        assert!(!super::points_here(&file, &binary));
+        Ok(())
+    }
+
+    #[test]
+    fn last_check_replaces_previous_outcome_without_identifiers() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut status = super::CheckSummary {
+            checked_at: 123,
+            failed: 1,
+            ..Default::default()
+        };
+        super::write_summary(dir.path(), &status)?;
+        status.failed = 0;
+        status.refreshed = 1;
+        super::write_summary(dir.path(), &status)?;
+        let bytes = std::fs::read(dir.path().join(super::LAST_CHECK))?;
+        assert_eq!(
+            serde_json::from_slice::<super::CheckSummary>(&bytes)?,
+            status
+        );
+        assert!(super::LAST_CHECK.starts_with('.'));
+        Ok(())
+    }
+
     #[test]
     fn renewal_requires_later_expiry_before_install() {
         for (automatic, direct) in [(true, false), (true, true), (false, true)] {

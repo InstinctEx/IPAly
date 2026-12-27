@@ -163,7 +163,7 @@ struct Smoke {
                 model.setAccount(model.account!, newLogin: true)
             },
         ]
-        for change in changes {
+        for (index, change) in changes.enumerated() {
             if !model.managed {
                 model.file = URL(fileURLWithPath: path)
                 model.useAccount = true
@@ -179,8 +179,10 @@ struct Smoke {
                 model.approve(request)
                 try await until { !model.busy }
             }
+            model.renew = true
             change(model)
-            precondition(!model.configured && !model.managed && model.identity.isEmpty && !model.renew)
+            precondition(!model.configured && !model.managed && model.identity.isEmpty)
+            precondition(model.renew == [0, 1, 3, 4, 5].contains(index))
         }
         if model.macAvailable {
             model.useMac = true

@@ -489,7 +489,52 @@ pub(crate) fn ids(inv: &crate::Inventory, separate: bool) -> Result<Vec<String>>
     );
     Ok(plan.ids_requested)
 }
+pub enum ResourceAction<'a> {
+    AppIds,
+    Certificates,
+    Revoke { serial: &'a str, confirm: &'a str },
+}
+
+pub fn resources(team: &str, action: ResourceAction<'_>) -> Result<Value> {
+    let _guard = crate::refresh::lock()?;
+    let saved = required()?;
+    saved.supports(team)?;
+    let source = saved.authentication_source()?;
+    let (provider, _backend) = source.connect(Box::new(source.storage()?))?;
+    let owner = workflow::hash_json(&(&saved.adsid, &saved.remote_provider))?;
+    run(async {
+        let mut session = saved.connect(provider).await?;
+        portal::account_resources(&mut session, team, &owner, action).await
+    })
+}
+
+// Only the app's original primary group is eligible. Individual extension
+// requests cannot expand the set of groups to register on a user's account.
+fn group_targets(
+    root: &Path,
+    inv: &crate::Inventory,
+    source: &str,
+    ids: &[String],
+) -> Result<Vec<String>> {
+    let group = format!("group.{source}");
+    let requested = |bundle: &crate::Bundle| -> Result<bool> {
+        Ok(crate::sign::requested_containers(&root.join(&bundle.path))?.contains(&group))
+    };
+    if !requested(&inv.app)? {
+        return Ok(Vec::new());
+    }
+    let mut targets = vec![ids[0].clone()];
+    for ext in &inv.extensions {
+        if requested(ext)? && ids.len() > 1 {
+            targets.push(ext.info.bundle_id.clone().context("Missing extension ID")?);
+        }
+    }
+    Ok(targets)
+}
+
 pub struct RegistrationPolicy {
+    pub customization: crate::customize::Customization,
+    pub provision_groups: bool,
     pub separate: bool,
     pub adapt: bool,
     pub for_install: bool,
@@ -537,9 +582,25 @@ pub fn request(
     let (libraries, library_hashes) = workflow::snapshot_libraries(tmp.path(), libraries)?;
     let library_actions = crate::package::validate(tmp.path(), &inv, false, &libraries)?;
     let source_ids = ids(&inv, separate)?;
+    ensure!(
+        !policy.provision_groups || policy.adapt,
+        "Enable permission adaptation before requesting App Groups"
+    );
+    ensure!(
+        policy.customization.suffix.is_none() || (policy.adapt && !policy.match_installed),
+        "Custom suffixes require adaptation and cannot target a team-suffixed update"
+    );
+    ensure!(
+        !policy.customization.debug || policy.adapt,
+        "Enable permission adaptation before requesting debugger access"
+    );
     let personal = crate::sign::needs_personal_copy(tmp.path(), &inv, team, policy.adapt)?
         || (!separate && !inv.extensions.is_empty())
-        || policy.match_installed;
+        || policy.match_installed
+        || policy.customization.suffix.is_some()
+        || policy.customization.debug
+        || policy.provision_groups;
+    crate::customize::apply(tmp.path(), &mut inv, &policy.customization)?;
     if policy.match_installed {
         ensure!(
             policy.adapt && policy.for_install && !mac,
@@ -550,6 +611,17 @@ pub fn request(
         portal::validate_bundle_ids(&ids(&inv, true)?)?;
     }
     let ids = ids(&inv, separate)?;
+    let targets = if policy.provision_groups {
+        group_targets(tmp.path(), &inv, &source_ids[0], &ids)?
+    } else {
+        Vec::new()
+    };
+    if policy.provision_groups {
+        ensure!(
+            !targets.is_empty(),
+            "This host does not request its primary App Group. Turn off App Group setup to continue without creating a group."
+        );
+    }
     let installed_build = if policy.for_install {
         ensure!(!mac, "Choose an iPhone for updates");
         usb::installed_build(device, &ids[0])?
@@ -563,6 +635,7 @@ pub fn request(
     let alternate = crate::package::team_bundle_id(&source_ids[0], team);
     let other_copy = policy.for_install
         && !policy.match_installed
+        && policy.customization.suffix.is_none()
         && installed_build.is_none()
         && alternate != ids[0]
         && usb::installed_build(device, &alternate)?.is_some();
@@ -581,6 +654,7 @@ pub fn request(
         removed,
         personal.then_some(team),
     )?;
+    let input_digest = policy.customization.bind(input_digest)?;
     let saved = required()?;
     saved.supports(team)?;
     ensure!(reachable()?, "The reviewed destination is unavailable");
@@ -588,7 +662,7 @@ pub fn request(
     let (provider, _backend) = source.connect(Box::new(source.storage()?))?;
     run(async {
         let mut session = saved.connect(provider).await?;
-        let preview = portal::preview(&mut session, team, device, &ids).await?;
+        let preview = portal::preview(&mut session, team, device, &ids, &targets).await?;
         let digest = workflow::hash_json(&(
             &preview,
             policy.for_install,
@@ -604,6 +678,7 @@ pub fn request(
             &input_digest,
         ))?;
         let mut plan = serde_json::to_value(&preview)?;
+        plan["customization"] = json!(policy.customization);
         plan["library_actions"] = json!(library_actions);
         plan["other_copy"] = other_copy.into();
         plan["storage_warning"] = storage
@@ -616,7 +691,12 @@ pub fn request(
         plan["digest"] = digest.clone().into();
         match request {
             Request::Preview => return Ok(plan),
-            Request::Resolve if other_copy || installed_build.is_some() || !preview.can_reuse() => {
+            Request::Resolve
+                if !policy.customization.is_default()
+                    || other_copy
+                    || installed_build.is_some()
+                    || !preview.can_reuse() =>
+            {
                 return Ok(plan);
             }
             Request::Resolve => {}
@@ -644,7 +724,9 @@ pub fn request(
             folder.path(),
         )
         .await?;
-        let _kept = folder.keep();
+        let kept = folder.keep();
+        // Cleanup is best effort. A failure must not discard a newly approved result.
+        prune_profiles(&root, &kept, std::time::SystemTime::now());
         let credentials = json!({"identity":identity,"profiles":profiles,"input_digest":input_digest,"personal":personal,"bundle_id":ids[0]});
         if matches!(request, Request::Resolve) {
             plan["credentials"] = credentials;
@@ -662,6 +744,58 @@ fn profile_root() -> Result<PathBuf> {
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
     Ok(root)
 }
+// Keep the newest successful preparation and everything from the last week.
+// Only unlink generated, regular profile files in private tempfile folders.
+// Never follow symlinks, recurse or touch unrelated files or saved recipes.
+fn prune_profiles(root: &Path, kept: &Path, now: std::time::SystemTime) {
+    const WEEK: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+    if !root.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    let Ok(dirs) = fs::read_dir(root) else {
+        return;
+    };
+    for item in dirs.flatten() {
+        let path = item.path();
+        let name = item.file_name();
+        let named = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(".tmp"))
+            .is_some_and(|id| id.len() == 6 && id.bytes().all(|c| c.is_ascii_alphanumeric()));
+        if !named
+            || path == kept
+            || !path.symlink_metadata().is_ok_and(|m| {
+                m.is_dir()
+                    && m.modified()
+                        .is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > WEEK))
+            })
+        {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&path) else {
+            continue;
+        };
+        let files = entries
+            .map(|entry| {
+                let file = entry.ok()?;
+                let name = file.file_name();
+                let index = name
+                    .to_str()?
+                    .strip_suffix(".mobileprovision")?
+                    .parse::<u16>()
+                    .ok()?;
+                (index <= 256 && file.file_type().ok()?.is_file()).then(|| file.path())
+            })
+            .collect::<Option<Vec<_>>>();
+        if let Some(files) = files {
+            for file in files {
+                let _ = fs::remove_file(file);
+            }
+            let _ = fs::remove_dir(&path);
+        }
+    }
+}
+
 pub(crate) fn renew(
     team: &str,
     device: &str,
@@ -681,6 +815,36 @@ pub(crate) fn renew(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stale_cache_cleanup_is_scoped_and_never_touches_recipes() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let support = home.path().join("Library/Application Support/IPA Inspect");
+        let profiles = support.join("Profiles");
+        let stale = profiles.join(".tmpABC123");
+        let kept = profiles.join(".tmpABC456");
+        let other = profiles.join(".tmpABC789");
+        let recipes = support.join("Recipes/.tmpABC123");
+        for dir in [&stale, &kept, &other, &recipes] {
+            fs::create_dir_all(dir)?;
+            fs::write(dir.join("0.mobileprovision"), b"fixture")?;
+        }
+        std::os::unix::fs::symlink(&recipes, profiles.join(".tmpLINK01"))?;
+        std::os::unix::fs::symlink(
+            recipes.join("0.mobileprovision"),
+            other.join("1.mobileprovision"),
+        )?;
+        let now = std::time::SystemTime::now();
+        prune_profiles(&profiles, &kept, now);
+        assert!(stale.exists());
+        prune_profiles(&profiles, &kept, now + Duration::from_secs(8 * 86400));
+        assert!(!stale.exists());
+        assert!(profiles.join(".tmpLINK01").is_symlink());
+        for dir in [kept, other, recipes] {
+            assert!(dir.join("0.mobileprovision").is_file());
+        }
+        Ok(())
+    }
+
     #[test]
     fn remote_provider_requires_https_and_isolates_state() {
         for invalid in [

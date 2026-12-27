@@ -14,11 +14,19 @@ fn word(data: &[u8], offset: usize) -> Result<u32> {
     ))
 }
 
+struct NameField {
+    offset: u64,
+    length: usize,
+    dependency: Option<usize>,
+}
+
 #[derive(Default)]
 pub(crate) struct Image {
     pub dependencies: Vec<String>,
     pub id: Option<String>,
     pub frameworks: bool,
+    names: Vec<NameField>,
+    arm64_range: Option<(u64, u64)>,
     command_count: u32,
     command_bytes: usize,
     first_section: Option<usize>,
@@ -33,77 +41,132 @@ pub(crate) fn read(path: &Path, kind: u32) -> Result<Image> {
         )
     })
 }
-// Accept the common universal iOS library pair without rewriting either slice.
-// Custom library link checks use the same metadata on both architectures.
+// Read both 32- and 64-bit fat tables, using their big-endian encoding.
+// Validate every slice, even those discarded from a staged executable.
 fn read_image(file: &mut (impl Read + Seek), len: u64, kind: u32) -> Result<Image> {
     let mut header = [0; 8];
     file.read_exact(&mut header)?;
-    if kind != 6 || header[..4] != [0xca, 0xfe, 0xba, 0xbe] {
-        file.rewind()?;
-        return parse(file, kind, None);
-    }
+    let stride = match u32::from_be_bytes(header[..4].try_into()?) {
+        0xcafebabe => 20,
+        0xcafebabf => 32,
+        _ => {
+            file.rewind()?;
+            return parse(file, kind, None);
+        }
+    };
+    let count = u32::from_be_bytes(header[4..].try_into()?) as usize;
     ensure!(
-        header[4..] == [0, 0, 0, 2],
-        "Expected an arm64 and arm64e library pair"
+        (1..=4).contains(&count),
+        "Expected iOS device slices including arm64"
     );
-    let mut table = [0; 40];
+    let mut table = vec![0; stride * count];
     file.read_exact(&mut table)?;
-    let mut slices = [None, None];
-    let mut previous = None;
-    for entry in table.as_chunks::<20>().0 {
+    let mut ranges = Vec::new();
+    let mut architectures = std::collections::BTreeSet::new();
+    let mut main = None;
+    let mut other = None;
+    for entry in table.chunks_exact(stride) {
         let field = |i| word(entry, i).map(u32::swap_bytes);
+        let cpu = field(0)?;
         let subtype = field(4)?;
-        let slot = match subtype & 0x00ff_ffff {
-            0 => 0,
-            2 => 1,
-            _ => anyhow::bail!("Unsupported library architecture"),
-        };
+        let arch = (cpu, subtype & 0x00ff_ffff);
         ensure!(
-            field(0)? == 0x0100000c && slices[slot].is_none(),
-            "Invalid library architecture pair"
+            matches!(arch, (0x0100000c, 0 | 2)) || (kind == 2 && matches!(arch, (12, 9 | 11))),
+            "Expected arm64, arm64e or legacy iPhone device slices"
         );
-        let offset = u64::from(field(8)?);
-        let size = u64::from(field(12)?);
-        let align = field(16)?;
+        ensure!(architectures.insert(arch), "Duplicate Mach-O architecture");
+        let (offset, size, align) = if stride == 20 {
+            (u64::from(field(8)?), u64::from(field(12)?), field(16)?)
+        } else {
+            ensure!(field(28)? == 0, "Invalid 64-bit architecture record");
+            (
+                u64::from_be_bytes(entry[8..16].try_into()?),
+                u64::from_be_bytes(entry[16..24].try_into()?),
+                field(24)?,
+            )
+        };
+        let end = offset
+            .checked_add(size)
+            .context("Mach-O slice size overflow")?;
         ensure!(
-            offset >= 48
+            offset >= 8 + table.len() as u64
                 && size >= 32
-                && offset + size <= len
+                && end <= len
                 && align < 32
                 && offset.is_multiple_of(1u64 << align),
-            "Invalid library slice bounds"
+            "Invalid Mach-O slice bounds"
         );
-        if let Some((start, end)) = previous {
-            ensure!(
-                offset >= end || offset + size <= start,
-                "Overlapping library slices"
-            );
-        }
-        previous = Some((offset, offset + size));
+        ensure!(
+            ranges
+                .iter()
+                .all(|&(start, stop)| offset >= stop || end <= start),
+            "Overlapping Mach-O slices"
+        );
+        ranges.push((offset, end));
         file.seek(SeekFrom::Start(offset))?;
-        slices[slot] = Some(parse(file.take(size), kind, Some(subtype))?);
+        let mut slice = parse(file.take(size), kind, Some((cpu, subtype)))?;
+        for field in &mut slice.names {
+            field.offset += offset;
+        }
+        match arch {
+            (0x0100000c, 0) => {
+                if kind == 2 {
+                    slice.arm64_range = Some((offset, size));
+                }
+                main = Some(slice);
+            }
+            (0x0100000c, 2) if kind == 6 => other = Some(slice),
+            _ => {}
+        }
     }
-    let [Some(main), Some(other)] = slices else {
-        anyhow::bail!("Missing arm64 library slice")
-    };
-    ensure!(
-        main.id == other.id
-            && main.dependencies == other.dependencies
-            && main.frameworks == other.frameworks,
-        "Library slices have different linking requirements"
-    );
+    let mut main = main.context("Missing arm64 device slice")?;
+    if let Some(other) = other {
+        ensure!(
+            main.id == other.id
+                && main.dependencies == other.dependencies
+                && main.frameworks == other.frameworks,
+            "Library slices have different linking requirements"
+        );
+        main.names.extend(other.names);
+    }
     Ok(main)
 }
 
-fn parse(mut file: impl Read, kind: u32, subtype: Option<u32>) -> Result<Image> {
-    let mut header = [0; 32];
-    file.read_exact(&mut header)?;
-    let cpu = word(&header, 8)?;
+/// Only called on private unpacked app/extension executables, before collecting
+/// entitlements, preparing library links and signing their new thin copies.
+pub(crate) fn prepare_executable(path: &Path) -> Result<Image> {
+    let image = read(path, 2)?;
+    let Some((offset, size)) = image.arm64_range else {
+        return Ok(image);
+    };
+    let mut fat = File::open(path)?;
+    fat.seek(SeekFrom::Start(offset))?;
+    let mut thin = tempfile::NamedTempFile::new_in(path.parent().context("Missing app")?)?;
     ensure!(
-        word(&header, 0)? == 0xfeedfacf
-            && word(&header, 4)? == 0x0100000c
-            && subtype.map_or(cpu & 0x00ffffff == 0, |expected| cpu == expected),
-        "Use a thin arm64 iPhone build"
+        std::io::copy(&mut fat.take(size), &mut thin)? == size,
+        "Truncated arm64 slice"
+    );
+    let result = read(thin.path(), 2)?;
+    ensure!(result.arm64_range.is_none(), "Nested universal binary");
+    thin.persist(path)
+        .context("Cannot stage the arm64 executable")?;
+    Ok(result)
+}
+
+fn parse(mut file: impl Read, kind: u32, architecture: Option<(u32, u32)>) -> Result<Image> {
+    let mut header = [0; 32];
+    let legacy = matches!(architecture, Some((12, _)));
+    let header_size = if legacy { 28 } else { 32 };
+    file.read_exact(&mut header[..header_size])?;
+    let cpu = word(&header, 4)?;
+    let subtype = word(&header, 8)?;
+    ensure!(
+        word(&header, 0)? == if legacy { 0xfeedface } else { 0xfeedfacf }
+            && architecture.map_or(cpu == 0x0100000c && subtype & 0x00ffffff == 0, |expected| (
+                cpu, subtype
+            )
+                == expected),
+        "Use an arm64 iPhone build"
     );
     ensure!(word(&header, 12)? == kind, "Unexpected Mach-O type");
     let count = word(&header, 16)?;
@@ -125,7 +188,7 @@ fn parse(mut file: impl Read, kind: u32, subtype: Option<u32>) -> Result<Image> 
         let cmd = word(rest, 0)?;
         let len = word(rest, 4)? as usize;
         ensure!(
-            len >= 8 && len.is_multiple_of(8) && len <= rest.len(),
+            len >= 8 && len.is_multiple_of(if legacy { 4 } else { 8 }) && len <= rest.len(),
             "Invalid load command"
         );
         let (data, next) = rest.split_at(len);
@@ -172,12 +235,23 @@ fn parse(mut file: impl Read, kind: u32, subtype: Option<u32>) -> Result<Image> 
                     data.get(offset..).context("Missing dependency name")?,
                 )?
                 .to_str()?;
+                if cmd != 0x8000001c {
+                    image.names.push(NameField {
+                        offset: (header_size + size - rest.len() - len + offset) as u64,
+                        length: name.len(),
+                        dependency: (cmd != 0xd).then_some(image.dependencies.len()),
+                    });
+                }
                 match cmd {
                     0xd => {
                         ensure!(image.id.is_none(), "Ambiguous library install name");
                         image.id = Some(name.to_owned())
                     }
-                    0x8000001c => image.frameworks |= name == "@executable_path/Frameworks",
+                    0x8000001c => {
+                        image.frameworks |= name == "@executable_path/Frameworks"
+                            || (kind == 2 && name == "@loader_path/Frameworks")
+                            || (kind == 6 && name == "@loader_path")
+                    }
                     _ => image.dependencies.push(name.to_owned()),
                 }
             }
@@ -189,6 +263,56 @@ fn parse(mut file: impl Read, kind: u32, subtype: Option<u32>) -> Result<Image> 
         "Missing iOS platform or invalid commands"
     );
     Ok(image)
+}
+
+/// Rewrite only validated strings in existing load commands of a staged copy.
+/// A universal library has one field per slice. Neither code nor offsets move.
+pub(crate) fn rewrite_names(
+    path: &Path,
+    kind: u32,
+    image: &Image,
+    id: Option<&str>,
+    dependencies: &[String],
+) -> Result<()> {
+    ensure!(
+        image.dependencies.len() == dependencies.len() && image.id.is_some() == id.is_some(),
+        "Invalid library mapping"
+    );
+    if image.id.as_deref() == id && image.dependencies == dependencies {
+        return Ok(());
+    }
+    let mut changes = Vec::new();
+    for field in &image.names {
+        let (old, new) = match field.dependency {
+            Some(i) => (image.dependencies[i].as_str(), dependencies[i].as_str()),
+            None => (
+                image.id.as_deref().context("Missing install name")?,
+                id.context("Missing install name")?,
+            ),
+        };
+        if old == new {
+            continue;
+        }
+        ensure!(
+            !new.contains('\0') && new.len() <= field.length,
+            "Insufficient space to relink this library. Rebuild with the correct install names and runpaths."
+        );
+        changes.push((field, new));
+    }
+    let mut file = File::options().write(true).open(path)?;
+    for (field, new) in changes {
+        let mut bytes = vec![0; field.length];
+        bytes[..new.len()].copy_from_slice(new.as_bytes());
+        file.seek(SeekFrom::Start(field.offset))?;
+        file.write_all(&bytes)?;
+    }
+    drop(file);
+    let result = read(path, kind)?;
+    ensure!(
+        result.id.as_deref() == id && result.dependencies == dependencies,
+        "Library name verification failed"
+    );
+    Ok(())
 }
 
 /// Add direct dependencies inside the private, unencrypted app snapshot.
@@ -361,6 +485,61 @@ mod tests {
             bad[at] = value;
             assert!(!valid(&bad), "accepted mutation at {at}");
         }
+    }
+
+    #[test]
+    fn universal_app_extraction_is_atomic_and_checks_every_slice() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("Example");
+        for wide in [false, true] {
+            let mut fat = Vec::new();
+            fat.extend((if wide { 0xcafebabfu32 } else { 0xcafebabeu32 }).to_be_bytes());
+            fat.extend(2u32.to_be_bytes());
+            // Test a table where arm64 isn't the first architecture.
+            for (subtype, offset) in [(2u32, 128u32), (0, 256)] {
+                fat.extend(0x0100000cu32.to_be_bytes());
+                fat.extend(subtype.to_be_bytes());
+                if wide {
+                    fat.extend(u64::from(offset).to_be_bytes());
+                    fat.extend(80u64.to_be_bytes());
+                    fat.extend(4u32.to_be_bytes());
+                    fat.extend(0u32.to_be_bytes());
+                } else {
+                    fat.extend(offset.to_be_bytes());
+                    fat.extend(80u32.to_be_bytes());
+                    fat.extend(4u32.to_be_bytes());
+                }
+            }
+            for (subtype, offset) in [(2u32, 128usize), (0, 256)] {
+                fat.resize(offset, 0);
+                fat.extend(
+                    [
+                        0xfeedfacf, 0x0100000c, subtype, 2, 2, 48, 0, 0, 0x32, 24, 2, 0, 0, 0,
+                        0x2c, 24, 0, 0, 0, 0,
+                    ]
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes),
+                );
+            }
+            for bad_offset in [128 + 72, 256 + 72, 128 + 40, 256 + 40, 128 + 8] {
+                let mut bad = fat.clone();
+                bad[bad_offset] = 1;
+                std::fs::write(&path, &bad)?;
+                assert!(prepare_executable(&path).is_err());
+                assert_eq!(std::fs::read(&path)?, bad);
+            }
+            if wide {
+                let mut overflow = fat.clone();
+                overflow[16..24].copy_from_slice(&u64::MAX.to_be_bytes());
+                std::fs::write(&path, &overflow)?;
+                assert!(prepare_executable(&path).is_err());
+                assert_eq!(std::fs::read(&path)?, overflow);
+            }
+            std::fs::write(&path, &fat)?;
+            assert!(prepare_executable(&path)?.arm64_range.is_none());
+            assert_eq!(std::fs::read(&path)?, &fat[256..]);
+        }
+        Ok(())
     }
 
     #[test]

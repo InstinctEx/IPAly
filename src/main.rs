@@ -30,6 +30,9 @@ enum Command {
     Devices,
     /// Check USB attachments without a trust handshake.
     DeviceIds,
+    InstalledApps {
+        id: String,
+    },
     /// Request pairing. Approve Trust on the selected phone.
     Pair {
         id: String,
@@ -74,6 +77,14 @@ enum Command {
         /// Allow loss of incompatible shared storage on this manual update only.
         #[arg(long, requires = "update_from")]
         allow_login_reset: bool,
+        /// Replace only the matching Mac wrapper from mac-review.
+        #[arg(long, requires = "mac")]
+        replace_mac: Option<String>,
+    },
+    /// List only recognized, signed wrappers under /Applications/iOS.
+    MacApps,
+    MacReview {
+        name: String,
     },
     RefreshList,
     /// Upgrade an existing app from protected inputs.
@@ -88,7 +99,7 @@ enum Command {
     },
     /// Manage hourly refresh checks.
     Schedule {
-        #[arg(value_parser=["enable","disable","status"])]
+        #[arg(value_parser=["enable","disable","status","repair","retry"])]
         action: String,
     },
     CheckDue,
@@ -105,6 +116,26 @@ enum Command {
 }
 #[derive(Subcommand)]
 enum Account {
+    /// List iOS development certificates with revocation review digests.
+    Certificates {
+        #[arg(long)]
+        team: String,
+    },
+    /// List registered iOS bundle identifiers and remaining capacity.
+    AppIds {
+        #[arg(long)]
+        team: String,
+    },
+    /// Revoke only the exact certificate in a fresh certificates review.
+    RevokeCertificate {
+        #[arg(long)]
+        team: String,
+        #[arg(long)]
+        serial: String,
+        #[arg(long)]
+        confirm: String,
+    },
+
     Login {
         /// Use the bundled provider or an explicitly selected HTTPS V3 URL.
         #[arg(long, default_value = "local")]
@@ -139,6 +170,10 @@ enum Account {
 }
 #[derive(clap::Args)]
 struct Registration {
+    #[command(flatten)]
+    customization: ipaly::customize::Customization,
+    #[arg(long, requires = "adapt")]
+    provision_groups: bool,
     ipa: PathBuf,
     /// Use minimal capabilities while retaining original bundle IDs.
     #[arg(long)]
@@ -170,6 +205,8 @@ impl Registration {
             &self.team,
             self.device.as_deref(),
             account::RegistrationPolicy {
+                customization: self.customization,
+                provision_groups: self.provision_groups,
                 separate: matches!(self.mode, Policy::SeparateProfiles),
                 adapt: self.adapt,
                 for_install: self.for_install,
@@ -189,6 +226,8 @@ enum Policy {
 
 #[derive(clap::Args)]
 struct Prepare {
+    #[command(flatten)]
+    customization: ipaly::customize::Customization,
     ipa: PathBuf,
     /// Use minimal capabilities with the reviewed development team.
     #[arg(long)]
@@ -229,6 +268,7 @@ impl Prepare {
             profiles: p.profiles,
             libraries: p.libraries,
             options: workflow::Options {
+                customization: p.customization,
                 identity: p.identity,
                 original_id: p.personal_team.is_some() && !p.match_installed,
                 personal_team: p.personal_team,
@@ -265,6 +305,25 @@ fn run() -> anyhow::Result<()> {
         }
         Command::Account { action } => {
             return match action {
+                Account::Certificates { team } => emit(account::resources(
+                    &team,
+                    account::ResourceAction::Certificates,
+                )?),
+                Account::AppIds { team } => {
+                    emit(account::resources(&team, account::ResourceAction::AppIds)?)
+                }
+                Account::RevokeCertificate {
+                    team,
+                    serial,
+                    confirm,
+                } => emit(account::resources(
+                    &team,
+                    account::ResourceAction::Revoke {
+                        serial: &serial,
+                        confirm: &confirm,
+                    },
+                )?),
+
                 Account::Login { provider } => match account::login(&provider) {
                     Ok(value) => emit(value),
                     Err(error) => {
@@ -292,6 +351,7 @@ fn run() -> anyhow::Result<()> {
                 }
             };
         }
+        Command::InstalledApps { id } => return emit(ipaly::usb::installed_apps(&id)?),
         Command::DeviceIds => return emit(usb::connected_ids()?),
         Command::Devices => return emit(usb::devices()?),
         Command::Identities => return emit(sign::identities()?),
@@ -336,13 +396,14 @@ fn run() -> anyhow::Result<()> {
             remember,
             update_from,
             allow_login_reset,
+            replace_mac,
         } => {
             anyhow::ensure!(
                 !inputs.match_installed || update_from.is_some(),
                 "Matching an installed ID requires a reviewed update"
             );
             let destination = if inputs.mac {
-                workflow::Destination::Mac
+                workflow::Destination::Mac(replace_mac.as_deref())
             } else {
                 workflow::Destination::Phone(update_from.as_deref(), allow_login_reset)
             };
@@ -353,11 +414,13 @@ fn run() -> anyhow::Result<()> {
                 remember,
             )?);
         }
+        Command::MacApps => return emit(ipaly::mac_target::wrappers()?),
+        Command::MacReview { name } => return emit(ipaly::mac_target::review(&name)?),
         Command::RefreshList => return emit(refresh::list()?),
         Command::Refresh { key, profiles } => return emit(refresh::refresh(&key, profiles)?),
         Command::Forget { key } => return refresh::forget(&key),
         Command::Schedule { action } => {
-            return emit(serde_json::json!({"enabled":refresh::schedule(&action)?}));
+            return emit(refresh::schedule(&action)?);
         }
         Command::CheckDue => return refresh::check_due(),
         Command::Inspect { ipa } => (ipa, None),

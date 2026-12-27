@@ -8,7 +8,7 @@ The bundled local Anisette helper is a separate process with its own Python runt
 
 Apple Account email, password and verification codes travel in a private pipe to the Rust helper and the unofficial Apple authentication flow. Developer tokens and ADI state are saved separately in Keychain. Passwords and verification codes are transient. Source IPA, profiles and saved recipe metadata remain local. The app drops raw authentication/helper stderr, and the local backend disables emulator/debug and access logging. Provider state and developer sessions from earlier formats require reauthentication. The virtual machine state is stored in a versioned Keychain namespace.
 
-Actual sign-in and provisioning are subject to Apple's service compatibility. Anonymous provisioning and restored-state OTP generation passed in the rebuilt package. Sign-in succeeded with StikStore in user testing. The current local protocol does not implement Apple Anisette resynchronization; a rejected session can require sign-out and manual sign-in again.
+Actual sign-in and provisioning are subject to Apple's service compatibility. Anonymous provisioning and restored-state OTP generation passed in the rebuilt package. Sign-in succeeded with StikStore in user testing. The local helper supports Anisette resynchronization. A rejected session can still require signing in again. See [provider checks](providers.md).
 
 ## Private repository checks
 

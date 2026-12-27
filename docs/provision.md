@@ -6,10 +6,37 @@ The native desktop app can prepare iOS development profiles without full Xcode. 
 
 1. Select the IPA and either **iPhone** or **This Mac**. Choose the extension policy and any custom libraries before preparing profiles. By default a personal copy shares one profile across all retained extensions. Open the extension count and enable **Use separate profiles** to request individual registrations. Strict local signing requires matching profiles or a compatible wildcard.
 2. Select a team if needed and click **Start**. The account helper checks the destination, exact App IDs and signing identity. When they already exist it fetches the profiles in the same process. Existing phone updates still require confirmation of the target build.
-3. If resources are missing, check the exact changes before **Approve & Install**. The helper rechecks the input fingerprint and portal state before applying them. A failed operation may have created resources. Review the account before retrying. IPAly never revokes certificates.
+3. If resources are missing, check the exact changes before **Approve & Install**. The helper rechecks the input fingerprint and portal state before applying them. A failed operation may have created resources. Review the account before retrying. Provisioning and refresh never revoke certificates. Revocation is a separate, explicitly confirmed action in Account resources.
 4. Signing checks entitlement coverage, identity, team, expiry and device. A changed IPA or library stops the operation. **Export IPA…** follows the same checks and asks where to save the archive.
 
 Re-authenticate if your session expires. Profile download may return cached expiry; direct and automatic renewal require a newer expiry before installation. See [refresh](refresh.md) for cache retention and sign-out. The direct path has synthetic protocol and policy coverage. StikStore sign-in, Mac profile preparation and signed Preview export succeeded in user testing. A tester also installed and updated an iPhone app and remained signed in after manual refresh. Expiry advancement and scheduled renewal still need verification.
+
+## App Group setup
+
+Use **Settings → Apple Account → Set up the app’s shared group** only if you need to provision a group. Leave it off to use existing profile grants. Permission adaptation must be enabled. For the CLI, add `--adapt --provision-groups` to account preview, resolve and prepare.
+
+IPAly inspects the host and retained extensions. The host must request its own primary group, `group.<source bundle ID>`. IPAly proposes only `group.<final bundle ID>`. An unrelated container, wildcard or extension-only request cannot create a group. With separate profiles, participating extension IDs also appear in the assignment list. Main-only signing uses the host ID.
+
+Review the identifier, group creation or reuse, capability changes and assignment targets. Approval asks Apple to assign the group even if it is already present. Existing assignments and other builds can be affected. A changed plan requires another review. The helper checks the downloaded profiles for the exact grant before continuing. Apple can deny a capability or return a stale profile. An error after approval can leave some changes applied. Check the account before retrying. Scheduled renewal never requests these changes.
+
+## Account resources
+
+Select a team in **Settings → Apple Account** and open **Account resources…**. Certificates shows iOS development certificate names, serials, machines, expiration where available and whether a valid local signing identity matches. App IDs lists registrations and reports remaining capacity when Apple supplies it. Do not share screenshots or command output containing these details.
+
+The two read-only CLI commands use your saved session.
+
+```sh
+ipaly account certificates --team "$TEAM"
+ipaly account app-ids --team "$TEAM"
+```
+
+**Revocation is permanent.** Other people, apps and saved refreshes using the certificate may lose signing access. Review the exact team, serial and machine before confirming **Revoke…**. The CLI equivalent is `ipaly account revoke-certificate --team "$TEAM" --serial "$SERIAL" --confirm "$DIGEST"` with the selected certificate’s review digest. IPAly rechecks the account, team and certificate against that digest and rejects ambiguous or changed records. It never removes the private key from the local Keychain. No test revocation is needed to inspect account resources.
+
+## Profile retention
+
+After successful account preparation, IPAly keeps the new profile directory and attempts to prune generated preparation folders over seven days old under `~/Library/Application Support/IPA Inspect/Profiles`. It skips links, unexpected file types and unknown folder layouts. Signing out leaves the cache intact. Saved apps have separate copies under `Recipes`. See [refresh storage](refresh.md).
+
+Group planning, revocation validation and cache retention have synthetic test coverage. Actual Apple Account changes require a separate approved live test.
 
 ## Credential-free authentication diagnostic
 
