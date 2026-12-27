@@ -536,7 +536,7 @@ final class Workbench: ObservableObject {
             }
             if !useMac { problem = ""; message = "" }
         } catch {
-            if !busy { usbIssue = "USB unavailable. Check libimobiledevice." }
+            if !busy { usbIssue = "USB unavailable. Reconnect your iPhone or reinstall IPAly." }
         }
     }
 

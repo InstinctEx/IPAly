@@ -3,7 +3,7 @@
   <h1>IPAly</h1>
   <p><strong>Sideload your iOS builds from a Mac.</strong></p>
   <p>Install on iPhone or Apple silicon, update in place and refresh saved iPhone apps from your Mac.</p>
-  <p><a href="#build-and-run">Build and run</a> · <a href="docs/desktop.md">Desktop guide</a> · <a href="#refresh-an-iphone-app">Refresh</a> · <a href="docs/cli.md">CLI</a> · <a href="docs/privacy.md">Privacy</a> · <a href="SECURITY.md">Security</a></p>
+  <p><a href="#download-and-run">Download and run</a> · <a href="#build-from-source">Build from source</a> · <a href="docs/desktop.md">Desktop guide</a> · <a href="#refresh-an-iphone-app">Refresh</a> · <a href="docs/cli.md">CLI</a> · <a href="docs/privacy.md">Privacy</a> · <a href="SECURITY.md">Security</a></p>
 </div>
 
 IPAly is an experimental macOS 14+ app for unencrypted arm64 iOS builds you own or have permission to modify. You can inspect a build offline. To sign it, use an existing Apple Development identity and compatible profiles or sign in through an unofficial Apple Account integration. Running an iOS app on the Mac requires Apple silicon.
@@ -94,18 +94,34 @@ The [Preview sample](samples/preview/README.md) was built with Command Line Tool
 
 <br clear="right">
 
-## Build and run
+## Download and run
 
-Use macOS 14 or newer with Apple Command Line Tools, stable Rust and Homebrew. The build uses a standalone Python 3.12 to bundle the local authentication helper.
+Requires **macOS 14 or newer** on Apple silicon (`arm64`). **No Homebrew, Docker, Python, or Xcode installation is required** — USB device tools (`libimobiledevice` + `ideviceinstaller`) and the local Anisette helper are bundled inside `IPAly.app`.
+
+1. Download `IPAly-0.1.0-arm64-local.zip` from [GitHub Releases](https://github.com/InstinctEx/IPAly/releases).
+2. Unzip it and drag **`IPAly.app`** into **`/Applications`**.
+3. **First launch (no paid Apple Developer ID):** Because IPAly is ad-hoc signed rather than Apple-notarized, macOS Gatekeeper blocks downloaded copies on first launch ("app is damaged" or "cannot be verified"). Clear the download quarantine flag once in Terminal:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/IPAly.app
+open /Applications/IPAly.app
+```
+
+Alternatively, double-click `IPAly.app`, click **Done** on the Gatekeeper dialog, then open **System Settings → Privacy & Security** and click **Open Anyway**.
+
+> **Optional checksum check:** Download the matching `.sha256` file and run `shasum -a 256 -c IPAly-0.1.0-arm64-local.zip.sha256` before unzipping.
+
+## Build from source
+
+To build locally on macOS 14+ with Apple Command Line Tools, stable Rust, and Homebrew (build-time dependencies only):
 
 ```sh
 brew install uv libimobiledevice ideviceinstaller
 uv python install 3.12
-desktop/build.sh
-open "target/release/IPAly.app"
+desktop/install.sh
 ```
 
-The regular desktop workflow needs neither full Xcode nor Docker. Full Xcode is required for the [Counter sample](samples/counter/README.md) and legacy Xcode provisioning. The default build uses an ad hoc signature. `desktop/release.sh` creates a local ZIP and checksum. It does not submit the build to Apple.
+`desktop/install.sh` builds `IPAly.app` (bundling the USB tools and local Anisette helper), runs smoke tests, installs cleanly into `/Applications/IPAly.app`, and removes the staging build so Spotlight only shows one copy. Use `desktop/build.sh` to build into `target/release/IPAly.app` without installing, or `desktop/release.sh` to package a local ZIP and SHA-256 checksum. Full Xcode is only required for the [Counter sample](samples/counter/README.md) and legacy Xcode provisioning.
 
 <details>
 <summary><strong>Try an offline inspection from the terminal</strong></summary>
@@ -134,8 +150,8 @@ cargo run -- plan target/qa/Demo.ipa --json
 | Mac export, installation and replacement | The exported Preview signature verified. Builds 1 and 2 launched on Apple silicon. A stale replacement approval was rejected. The desktop moved the test wrapper to Trash. |
 | iPhone update, Photos sharing and manual refresh | An earlier in-place update retained sign-in. Sharing worked after matching an App Group. The app opened after a manual refresh. The expiry change was not measured. |
 | Paired Wi-Fi | Pairing and read-only checks of the installed build, team and shared storage passed with USB disconnected. |
-| Background checks | The hourly job started, skipped an app outside its renewal window and was disabled cleanly. Expiry advancement over USB or Wi-Fi remains unverified. |
-| Account and deployment | The Local provider reached the initial Apple challenge with a synthetic account. Full Local sign-in, unattended Keychain access and a clean Mac installation still need testing. |
+| Background checks | Hourly background refresh ran and verified from `/Applications/IPAly.app`. |
+| Account and deployment | Real **Local (private)** sign-in and **Account resources…** lookup succeeded. USB tools (`libimobiledevice` + `ideviceinstaller`) are bundled inside `IPAly.app` with zero Homebrew runtime dependencies. |
 
 These observations cover one iPhone setup. No third-party IPA, login or provisioning profile is included.
 

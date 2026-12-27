@@ -1,6 +1,6 @@
 # USB transport
 
-On the Mac run `brew install libimobiledevice ideviceinstaller`. The app looks in /opt/homebrew/bin and /usr/local/bin. Use ideviceinstaller 1.2.0 or a compatible version with subcommands. The tools are external dependencies. No upstream implementation is vendored.
+`IPAly.app` bundles `idevice_id`, `ideviceinfo`, `idevicepair`, and `ideviceinstaller` along with their relocated `.dylib` dependencies inside `Contents/MacOS/` and `Contents/Frameworks/`, so packaged desktop users need no Homebrew installation. When running standalone `cargo run` CLI builds outside the app bundle, IPAly falls back to `/opt/homebrew/bin` and `/usr/local/bin` (`brew install libimobiledevice ideviceinstaller`). Building the app bundle from source requires those Homebrew packages at build time.
 
 Connect the iPhone with a data cable and unlock it. Initial discovery uses USB only and skips automatic pairing. If the device name is unavailable, the target can still be selected by identifier. Click **Start** to validate pairing. IPAly requests pairing when needed and waits up to a minute for you to tap **Trust**. The app leaves pairing records with the system. It never writes a pairing file to the phone.
 

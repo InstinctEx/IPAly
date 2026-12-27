@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
     io::{BufReader, Read},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -97,13 +97,28 @@ fn read_output(stream: impl Read, listing: bool, report: bool) -> Result<String>
     String::from_utf8(bytes).context("USB response is not UTF-8")
 }
 
+fn resolve_tool(tool: &str, bundled_dir: Option<&Path>) -> Result<PathBuf> {
+    if let Some(dir) = bundled_dir {
+        let bundled = dir.join(tool);
+        if bundled.is_file() {
+            return Ok(bundled);
+        }
+    }
+    ["/opt/homebrew/bin", "/usr/local/bin"]
+        .map(|dir| Path::new(dir).join(tool))
+        .into_iter()
+        .find(|path| path.is_file())
+        .with_context(|| {
+            format!(
+                "Missing bundled USB tool {tool}. Reinstall IPAly (or install libimobiledevice and ideviceinstaller for CLI builds)"
+            )
+        })
+}
+
 impl Tools for Homebrew {
     fn run(&self, tool: &str, args: &[&str], seconds: u64) -> Result<String> {
-        let path = ["/opt/homebrew/bin", "/usr/local/bin"]
-            .map(|dir| Path::new(dir).join(tool))
-            .into_iter()
-            .find(|path| path.is_file())
-            .context("Run brew install libimobiledevice ideviceinstaller, then retry")?;
+        let exe = std::env::current_exe().ok();
+        let path = resolve_tool(tool, exe.as_deref().and_then(Path::parent))?;
         // Never log arbitrary device output. Clear overrides such as USBMUXD_SOCKET_ADDRESS.
         let pairing = tool == "idevicepair" && args.last() == Some(&"pair");
         let mut child = Command::new(path)
@@ -839,6 +854,16 @@ mod tests {
             assert!(fake.calls.borrow().iter().all(|s| !s.ends_with(FILE)));
         }
     }
+    #[test]
+    fn bundled_usb_tool_takes_precedence_over_system_paths() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let fake_tool = dir.path().join("idevice_id");
+        std::fs::write(&fake_tool, b"")?;
+        assert_eq!(resolve_tool("idevice_id", Some(dir.path()))?, fake_tool);
+        assert!(resolve_tool("nonexistent-usb-tool", Some(dir.path())).is_err());
+        Ok(())
+    }
+
     #[test]
     fn incomplete_installation_is_never_retried() {
         let fake = Fake {

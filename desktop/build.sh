@@ -22,11 +22,16 @@ cp desktop/Impactor-LICENSE.txt "$contents/Resources/"
 target/anisette-build/venv-3.12/bin/python desktop/scripts/notices.py "$contents/Resources"
 cp "$target/ipaly" "$contents/MacOS/ipaly-cli"
 cp target/anisette-build/dist/anisette-local "$contents/MacOS/"
+python3 desktop/scripts/bundle-usb.py "$contents"
 swiftc -O -target "$(uname -m)-apple-macosx14.0" desktop/*.swift -o "$contents/MacOS/IPAly"
 swift desktop/scripts/icon.swift "$stage/AppIcon.iconset"
 iconutil -c icns "$stage/AppIcon.iconset" -o "$contents/Resources/AppIcon.icns"
-codesign --force --sign "${IPALY_SIGN_IDENTITY:--}" "$contents/MacOS/ipaly-cli"
-codesign --force --sign "${IPALY_SIGN_IDENTITY:--}" "$contents/MacOS/anisette-local"
+for dylib in "$contents"/Frameworks/*.dylib; do
+    codesign --force --sign "${IPALY_SIGN_IDENTITY:--}" "$dylib"
+done
+for helper in idevice_id ideviceinfo idevicepair ideviceinstaller ipaly-cli anisette-local; do
+    codesign --force --sign "${IPALY_SIGN_IDENTITY:--}" "$contents/MacOS/$helper"
+done
 codesign --force --sign "${IPALY_SIGN_IDENTITY:--}" "$stage/IPAly.app"
 codesign --verify --deep --strict "$stage/IPAly.app"
 if [[ -d "$app" ]]; then mv "$app" "$stage/previous.app"; fi

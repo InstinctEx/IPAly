@@ -27,8 +27,6 @@ cask "ipaly" do
 
   depends_on arch: :$cpu
   depends_on macos: ">= :sonoma"
-  depends_on formula: "libimobiledevice"
-  depends_on formula: "ideviceinstaller"
 
   app "IPAly.app"
 
