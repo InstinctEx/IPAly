@@ -163,7 +163,7 @@ final class AccountLogin: ObservableObject {
                     guard self.child === process else { return }
                     stop()
                     if event.event == "diagnostic" {
-                        authenticationNotice = "Authentication check passed. You can sign in."
+                        authenticationNotice = "Apple responded to the test request. Sign in to verify your account."
                     } else {
                         problem = event.message ?? "Authentication check failed."
                     }

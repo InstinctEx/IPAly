@@ -80,6 +80,7 @@ struct Smoke {
                 try await until { !helper.waiting && helper.problem.contains("-29004") }
                 helper.checkAuthentication(reset: true)
                 try await until { !helper.waiting && !helper.authenticationNotice.isEmpty }
+                precondition(helper.authenticationNotice.contains("Sign in to verify"))
                 precondition(helper.problem.isEmpty && !ready)
             } else if mode == "error" || mode == "diagnostic" || mode == "timeout" {
                 try await until { !helper.problem.isEmpty }

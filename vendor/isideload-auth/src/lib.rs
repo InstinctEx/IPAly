@@ -9,6 +9,10 @@ pub mod auth;
 pub mod dev;
 pub mod util;
 
+// Upstream isideload GrandSlam client identity (commits 629759e, 476ca11, d5c6e65).
+const CLIENT_APP_NAME: &str = "Xcode";
+const CLIENT_BUNDLE_ID: &str = "com.apple.dt.Xcode";
+
 #[derive(Debug, thiserror::Error)]
 pub enum SideloadError {
     #[error("Auth error {0}: {1}")]
@@ -151,6 +155,7 @@ pub fn safe_auth_failure(report: &Report) -> String {
         }
     }
     match status {
+        Some(status) if stage == "Apple sign-in challenge" && status == "Apple status -20970" => "Apple rejected the initial sign-in request (-20970) before password verification. Check your Apple Account address. If it is correct, the app may need an authentication update.".into(),
         Some(status) if stage == "Apple sign-in challenge" && status == "Apple status -29004" => "Apple rejected the selected authentication environment (-29004) before password verification. Check the selected provider in Authentication options before trying again.".into(),
         Some(status) if stage == "Apple device-authentication finish" && status == "HTTP 401" => "Apple rejected device authentication (HTTP 401), before password verification. Check again later or use an existing compatible development profile.".into(),
         Some(status) => format!("{stage} failed ({status})."),

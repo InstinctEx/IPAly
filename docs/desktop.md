@@ -12,7 +12,19 @@ desktop/smoke.sh
 open "target/release/IPAly.app"
 ```
 
-The script verifies an ad hoc local signature. Distribution still requires Developer ID signing and notarization. The smoke test checks the packaged executable using synthetic Share and Widget plists, a filename with punctuation, both registration policies, a missing input, and fake sign-in, verification, timeout, cancellation and credential-invalidation checks. Add `--scan` to exercise read-only USB and Keychain discovery, refresh listing and schedule status. This can initialize the protected recipe directory.
+To install IPAly permanently into `/Applications/IPAly.app` without leaving a duplicate copy in Spotlight:
+
+```sh
+desktop/install.sh
+```
+
+The default build uses an ad hoc local signature. For personal use without a paid Apple Developer membership, you can keep Keychain permissions stable across rebuilds by creating a free local **Code Signing** certificate in Keychain Access (*Certificate Assistant → Create a Certificate…*) or using your existing free `Apple Development` identity via `IPALY_SIGN_IDENTITY`:
+
+```sh
+IPALY_SIGN_IDENTITY="IPAly Local Signing" desktop/install.sh
+```
+
+Public binary distribution to other Macs still requires Developer ID signing and notarization. The smoke test checks the packaged executable using synthetic Share and Widget plists, a filename with punctuation, both registration policies, a missing input, and fake sign-in, verification, timeout, cancellation and credential-invalidation checks. Add `--scan` to exercise read-only USB and Keychain discovery, refresh listing and schedule status. This can initialize the protected recipe directory.
 
 ## Use
 

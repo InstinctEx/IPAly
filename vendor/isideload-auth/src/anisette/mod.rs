@@ -76,6 +76,10 @@ impl AnisetteData {
             "prkgen": "true",
             "svct": "iCloud"
         });
+        cpd.insert(
+            "capp".into(),
+            plist::Value::String(crate::CLIENT_APP_NAME.into()),
+        );
 
         for (key, value) in headers {
             cpd.insert(key.to_string(), plist::Value::String(value));

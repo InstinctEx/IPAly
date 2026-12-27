@@ -236,11 +236,23 @@ impl GrandSlam {
             "User-Agent",
             HeaderValue::from_str(&client_info.user_agent)?,
         );
-        headers.insert("X-Xcode-Version", HeaderValue::from_static("27.2 (27B52)"));
+        headers.insert(
+            "X-Apple-Client-App-Name",
+            HeaderValue::from_static(crate::CLIENT_APP_NAME),
+        );
+        headers.insert(
+            "X-Apple-I-Client-Bundle-Id",
+            HeaderValue::from_static(crate::CLIENT_BUNDLE_ID),
+        );
+        headers.insert(
+            "X-Xcode-Version",
+            HeaderValue::from_static("27.0 (27A5218g)"),
+        );
         headers.insert(
             "X-Apple-App-Info",
             HeaderValue::from_static("com.apple.gs.xcode.auth"),
         );
+        headers.insert("X-Apple-I-SRL-NO", HeaderValue::from_static("C02000000000"));
         headers.insert(
             reqwest::header::CONNECTION,
             HeaderValue::from_static("close"),
@@ -309,5 +321,25 @@ impl GrandSlamErrorChecker for Dictionary {
         }
 
         Ok(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base_headers_include_upstream_client_identity_and_serial() {
+        let info = AnisetteClientInfo {
+            client_info:
+                "<MacBookPro17,1> <Mac OS X;15.0;24A335> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+                    .into(),
+            user_agent: "akd/1.0 CFNetwork/1568.100.1 Darwin/24.0.0".into(),
+        };
+        let headers = GrandSlam::base_headers(&info, false).unwrap();
+        assert_eq!(headers["X-Apple-Client-App-Name"], "Xcode");
+        assert_eq!(headers["X-Apple-I-Client-Bundle-Id"], "com.apple.dt.Xcode");
+        assert_eq!(headers["X-Apple-I-SRL-NO"], "C02000000000");
+        assert_eq!(headers["X-Apple-App-Info"], "com.apple.gs.xcode.auth");
     }
 }

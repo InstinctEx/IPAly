@@ -5,3 +5,5 @@ Derived from MIT-licensed isideload 0.6.3 (https://crates.io/crates/isideload/0.
 Do not treat this subset as a full isideload replacement. Review upstream changes and audit this dependency when upgrading.
 
 IPAly also derives Mac client versions at runtime and supports a local resynchronization challenge, including routing updates. Keep provider state private when testing changes.
+
+The authentication requests include the upstream isideload GrandSlam client headers and environment fields ([environment fix](https://github.com/nab138/isideload/commit/629759e), [application name](https://github.com/nab138/isideload/commit/476ca11), [bundle ID](https://github.com/nab138/isideload/commit/d5c6e65)). The existing provider state and Keychain namespaces are preserved.

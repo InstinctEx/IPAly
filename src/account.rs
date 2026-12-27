@@ -507,9 +507,19 @@ pub fn diagnose(local: bool, reset: bool, provider_url: &str) -> Result<Value> {
             .diagnose_login_challenge()
             .await
             .map_err(diagnostic)?;
-        Ok(
-            json!({"event":"diagnostic", "status":"Authentication and initial challenge ready", "provider": source.label(), "apple_status":code}),
-        )
+        Ok(diagnostic_result(&source, code))
+    })
+}
+
+// A synthetic rejection also occurs on some real sign-in attempts. It
+// establishes connectivity only, even when provisioning completed.
+fn diagnostic_result(source: &AuthenticationSource, code: i64) -> Value {
+    json!({
+        "event": "diagnostic",
+        "status": "Apple responded to a synthetic request. Account sign-in remains unverified.",
+        "provider": source.label(),
+        "apple_status": code,
+        "sign_in_verified": false
     })
 }
 pub fn login(provider_url: &str) -> Result<Value> {
@@ -929,6 +939,23 @@ mod tests {
             RemoteV3AnisetteProvider::new(&endpoint, Box::new(InMemoryStorage::new()), "0".into());
         assert!(provider.is_ok());
         assert!(isideload::auth::grandslam::GrandSlam::build_reqwest_client(false, None).is_ok());
+    }
+    #[test]
+    fn synthetic_rejection_cannot_confirm_sign_in() {
+        let source = AuthenticationSource::parse("local").unwrap();
+        let result = diagnostic_result(&source, -20970);
+        assert_eq!(result["apple_status"], -20970);
+        assert_eq!(result["sign_in_verified"], false);
+        assert_eq!(result["event"], "diagnostic");
+        assert!(!result["status"].as_str().unwrap().contains("ready"));
+        let error = rootcause::report!(isideload::SideloadError::AuthWithMessage(
+            -20970,
+            "private response".into()
+        ))
+        .context("GrandSlam error during initial login request");
+        let message = isideload::safe_auth_failure(&error.into());
+        assert!(message.contains("-20970") && message.contains("before password verification"));
+        assert!(!message.contains("private response"));
     }
     #[test]
     fn diagnostic_does_not_expose_server_message() {

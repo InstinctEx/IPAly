@@ -91,7 +91,7 @@ struct SignInSheet: View {
                     Button("Reset provider authentication…") { confirmReset = true }
                 }.disabled(login.waiting || !validProvider)
                 if !login.authenticationNotice.isEmpty {
-                    Label(login.authenticationNotice, systemImage: "checkmark.circle")
+                    Label(login.authenticationNotice, systemImage: "info.circle")
                         .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }

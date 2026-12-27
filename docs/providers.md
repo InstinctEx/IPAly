@@ -1,6 +1,6 @@
 # Anisette provider comparison
 
-**StikStore** at `https://ani.stikstore.app` is the desktop default. It passed two comparison probes and a separate packaged check. A passing probe means Apple returned its expected unknown-account status (`-20970`) after provisioning a fresh virtual identity. A complete login requires additional steps. Review [privacy and scope](#privacy-and-scope) before choosing an external provider.
+**StikStore** at `https://ani.stikstore.app` is the desktop default. The historical comparisons below used a reserved synthetic address. “Passed” means the provider generated data and Apple answered with `-20970`. A real sign-in also produced that response before password verification. These results establish connectivity only. Review [privacy and scope](#privacy-and-scope) before choosing an external provider.
 
 ## Public presets
 
@@ -28,4 +28,4 @@ This is a point-in-time comparison from one connection. It covers the app’s re
 
 Local and the Mac presets derive client and user-agent versions from macOS, Darwin and CFNetwork. The virtual model remains fixed. The device identifier belongs to the provider’s virtual identity. Local synchronization handles Apple’s challenge through CoreADI and retains updated routing and virtual state after a successful exchange. See the [Anisette protocol reference](https://github.com/Dadoum/apple-crates/blob/main/grandslam/src/grandslam/anisette.rs).
 
-The packaged helper reached the expected initial challenge (`-20970`) with fresh synthetic identities on both Local and StikStore. The earlier `-29004` rejection did not recur at that step. This comparison cannot establish why a real login failed or prove a complete login or live resynchronization. Protocol tests use simulated state.
+The packaged helper reached the expected initial challenge (`-20970`) with fresh synthetic identities on both Local and StikStore after aligning the GrandSlam client headers with upstream `isideload` (`629759e`, `476ca11`, `d5c6e65`). The earlier `-29004` rejection did not recur. Real Local sign-in, Account resources lookup, and background refresh subsequently succeeded in user testing. Live Anisette resynchronization (`hsc == 434`) still has protocol-level test coverage only.

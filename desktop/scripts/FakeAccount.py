@@ -49,7 +49,7 @@ elif args == ["account", "diagnose", "--local"] and mode == "recovery":
     emit({"event": "failed", "message": "Apple rejected the local authentication environment (-29004)."})
     sys.exit(1)
 elif args == ["account", "diagnose", "--local", "--reset"] and mode == "recovery":
-    emit({"event": "diagnostic", "status": "Local authentication and initial challenge ready", "apple_status": -20970})
+    emit({"event": "diagnostic", "status": "Synthetic response", "apple_status": -20970, "sign_in_verified": False})
 elif args == ["account", "logout"] and mode == "model":
     (root / "incomplete").touch()
     sys.exit("Sign-out incomplete")
