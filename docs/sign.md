@@ -42,7 +42,7 @@ Select a trusted library with an internal name such as `@rpath/Example.dylib`. I
 
 ## iPhone sharing test
 
-Instagram stayed signed in after an in-place update, but Photos → Share initially asked for a login. The host had no App Groups. The app and Share requested two common containers. The profile granted a team-suffixed version of one. After IPAly matched that grant, Photos sharing worked. During the transition the tester allowed possible login loss and Instagram reported a sign-in through iCloud Keychain. A later manual refresh left the tester signed in.
+In one iPhone test the host stayed signed in after an update while Photos → Share requested a login. The host lacked App Groups. The app and Share requested two common containers, and the profile granted a team-suffixed version of one. Sharing worked after IPAly matched that grant. Sign-in recovery occurred during the transition, so this test cannot establish uninterrupted session retention. Check both the app and each extension after an update.
 
 To check another app, confirm the team and bundle ID, keep the extension and update in place. Open the host once, then try the extension from its normal entry point. For Share, choose a photo and check the account shown before sending anything. Test each feature separately. A widget, notification service or camera extension can need different permissions.
 

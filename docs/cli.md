@@ -8,7 +8,7 @@ cargo run -- identities
 cargo run -- preflight sample.ipa --identity "$IDENTITY" --profile "$PROFILE" --device "$UDID"
 ```
 
-Review the device, profile team, bundle ID, options and expiration. Pass the returned digest as `--confirm "$DIGEST"` to `install` or `export` with the same arguments. Export requires `--output new.ipa` and refuses to replace existing files. Omit the device at both steps for offline export. For **This Mac**, use `--mac` for account preview, account prepare, preflight and either install or export. For iPhone installation, use a paired device and optionally add `--remember` for local refresh storage. Use `--wifi-refresh` at both steps to permit a paired Wi-Fi fallback for refresh. With an established direct developer session, use `--auto-renew` at both steps to permit profile renewal for the saved identity, team, device and exact App IDs. Hourly checks require a separate `schedule enable` command.
+Review the device, profile team, bundle ID, selected build, retained extensions, permission report, options and expiration. Use `phone-review "$UDID" "$TEAM" "$BUNDLE"` to read the installed build and verify ownership before a local-profile update. Pass the preflight digest as `--confirm "$DIGEST"` to `install` or `export` with the same arguments. Export requires `--output new.ipa` and refuses to replace existing files. Omit the device at both steps for offline export. For **This Mac**, use `--mac` for account preview, account prepare, preflight and either install or export. For iPhone installation, use a paired device and optionally add `--remember` for local refresh storage. Use `--wifi-refresh` at both steps to permit a paired Wi-Fi fallback for refresh. With an established direct developer session, use `--auto-renew` at both steps to permit profile renewal for the saved identity, team, device and exact App IDs. Hourly checks require a separate `schedule enable` command.
 
 For phone updates include `--for-install` with `account preview`, `resolve` and `prepare`. Check the returned `installed_build` against the intended target. A matching installation requires approval even if account resources are reusable. To update, pass `--update-from` with the reviewed installed build to `install`. Omitting it means fresh installation only. A changed or missing update target stops the operation.
 
@@ -20,14 +20,18 @@ For separate profiles use `--mode separate-profiles` and repeat `--profile`, mai
 
 ```sh
 cargo run -- schedule status
-cargo run -- refresh-list
+cargo run -- refresh-list --report
 ```
 
-These commands show the scheduler and saved inputs. Keep the output private because it can identify a device or account. Use `cargo run -- refresh "$KEY"` only after checking the saved target and build. It can reinstall the app. The `check-due` command can update every eligible saved app. See [refresh behavior](refresh.md#check-a-refresh).
+These commands show the scheduler and saved inputs. Keep the output private because it can identify a device or account. The report includes an unreadable count. Review the saved target, build and choices. Both `cargo run -- refresh "$KEY" --revision "$REVISION"` and `cargo run -- forget "$KEY" --revision "$REVISION"` require the revision from that row. Forget removes local refresh data. Refresh can reinstall the app. The `check-due` command can update every eligible saved app. See [refresh behavior](refresh.md#check-a-refresh).
 
 ## Local packaging
 
-`desktop/release.sh` creates a locally signed ZIP and SHA-256 checksum in target/release. It verifies the extracted copy. Developer ID signing and submission to Apple are a separate explicit release operation using `--submit-for-notarization`, DEVELOPER_ID and NOTARY_PROFILE. After notarization, `desktop/cask.sh HTTPS_RELEASE_DIRECTORY` emits a cask for review. These publication steps are unverified and nothing is published automatically.
+`desktop/release.sh` creates a locally signed ZIP and SHA-256 checksum in target/release. It verifies the extracted signature, checks the notice files and runs desktop and helper smoke tests on the extracted copy. The build collects available license texts and a host-specific dependency inventory under `Contents/Resources/Notices`. The Python helper sources and pinned requirements are under `Notices/source/backend`. Restore the build script’s `.sh` extension in a separate working copy. These files are informational. Review the exact runtime and dependency sources, redistribution terms and any missing notices before wider distribution. Verify launch and signing on a clean supported Mac. Developer ID signing and submission to Apple are a separate explicit release operation using `--submit-for-notarization`, DEVELOPER_ID and NOTARY_PROFILE. After notarization, `desktop/cask.sh HTTPS_RELEASE_DIRECTORY` emits a cask for review. These publication steps are unverified and nothing is published automatically.
+
+## Selection review
+
+`plan sample.ipa --json --snapshot` inspects a private copy and returns its `ipa_digest`. Repeat `--remove-extension` for excluded paths. A plan returns the retained paths and blocking reasons. Candidate IDs, the new-registration range and remaining capacity are separate. `library-digests` accepts the ordered library paths. To bind account preview, resolution and preparation to the same selection, repeat `--inspected` with the IPA digest first, followed by those library digests. Compare preflight’s `inspected` array before executing.
 
 ## Offline inspection
 
@@ -58,7 +62,7 @@ Warning              Share may have reduced functionality with the main profile
 Warning              Widget may have reduced functionality with the main profile
 ```
 
-Separate profiles lists all three IDs and estimates 0–3 new registrations. Existing registrations could be reusable. Frameworks and dylibs add no IDs. The preview excludes nested apps and unrecognized plug-ins. It cannot verify capabilities, signatures, active slots, registration availability or expiry. Missing fields appear as null in JSON. A missing, malformed or repeated required ID makes the upper bound unknown. The plan is deterministic for the same inventory and mode. Timing varies.
+Separate profiles lists all three IDs and estimates 0–3 new registrations. Existing registrations could be reusable. Frameworks and dylibs add no IDs. The preview flags nested apps and unrecognized plug-ins as blockers. It cannot verify capabilities, signatures, active slots, registration availability or expiry. Missing fields appear as null in JSON. A missing, malformed or repeated required ID makes the upper bound unknown. The plan is deterministic for the same inventory and mode. Timing varies.
 
 ## Scope and limits
 

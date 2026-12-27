@@ -16,6 +16,8 @@ use std::{
 #[derive(Serialize, Deserialize)]
 pub struct Recipe {
     key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    build: Option<String>,
     bundle_id: String,
     device: String,
     expires: i64,
@@ -61,7 +63,13 @@ fn path(key: &str) -> Result<PathBuf> {
 fn load(key: &str) -> Result<Recipe> {
     let dir = path(key)?;
     ensure!(dir.symlink_metadata()?.is_dir(), "Invalid recipe");
-    let r: Recipe = serde_json::from_reader(File::open(dir.join("recipe.json"))?)?;
+    let record = dir.join("recipe.json");
+    let meta = record.symlink_metadata()?;
+    ensure!(
+        meta.is_file() && meta.len() <= 4 << 20,
+        "Invalid recipe file"
+    );
+    let r: Recipe = serde_json::from_reader(File::open(record)?)?;
     ensure!(
         r.key == key
             && r.key == hash_json(&(&r.device, &r.bundle_id))?
@@ -82,20 +90,69 @@ fn write(dir: &Path, r: &Recipe) -> Result<()> {
     file.persist(dir.join("recipe.json"))?;
     Ok(())
 }
-pub fn list() -> Result<Vec<Recipe>> {
-    let mut items = vec![];
+#[derive(Serialize)]
+pub struct Entry {
+    #[serde(flatten)]
+    pub recipe: Recipe,
+    revision: String,
+}
+
+#[derive(Default, Serialize)]
+pub struct Listing {
+    pub items: Vec<Entry>,
+    pub unreadable: usize,
+}
+
+impl Listing {
+    pub(crate) fn using_identity(&self, identity: &str) -> Option<usize> {
+        (self.unreadable == 0).then(|| {
+            self.items
+                .iter()
+                .filter(|entry| entry.recipe.options.identity.eq_ignore_ascii_case(identity))
+                .count()
+        })
+    }
+}
+
+pub fn list() -> Result<Listing> {
+    let mut listing = Listing::default();
     for dir in fs::read_dir(root()?)? {
-        let name = dir?.file_name();
+        let name = match dir {
+            Ok(dir) => dir.file_name(),
+            Err(_) => {
+                listing.unreadable += 1;
+                continue;
+            }
+        };
         let key = name.to_string_lossy();
-        if !key.starts_with('.') {
-            items.push(load(&key)?);
+        if key.starts_with('.') {
+            continue;
+        }
+        match load(&key) {
+            Ok(recipe) => listing.items.push(Entry {
+                revision: hash_json(&recipe)?,
+                recipe,
+            }),
+            Err(_) => listing.unreadable += 1,
         }
     }
-    items.sort_by_key(|r| r.expires);
-    Ok(items)
+    listing.items.sort_by_key(|r| r.recipe.expires);
+    Ok(listing)
 }
-pub fn forget(key: &str) -> Result<()> {
+
+// The caller holds the same lock as pause/save and the scheduler. A device
+// and bundle key can refer to an entirely different build after review.
+fn reviewed(key: &str, revision: &str) -> Result<Recipe> {
+    let recipe = load(key).context("Saved app unavailable. Reload Saved apps.")?;
+    ensure!(
+        hash_json(&recipe)? == revision,
+        "Saved app changed. Review it again."
+    );
+    Ok(recipe)
+}
+pub fn forget(key: &str, revision: &str) -> Result<()> {
     let _guard = lock()?;
+    reviewed(key, revision)?;
     fs::remove_dir_all(path(key)?)?;
     Ok(())
 }
@@ -134,6 +191,7 @@ pub(crate) fn save(s: &Stage) -> Result<()> {
     }
     let recipe = Recipe {
         key: k,
+        build: s.review.selected_build.clone(),
         bundle_id: s.review.bundle_id.clone(),
         device: s.inputs.options.device.clone().context("Missing device")?,
         expires: s.review.expires,
@@ -159,9 +217,9 @@ pub(crate) fn save(s: &Stage) -> Result<()> {
     }
     Ok(())
 }
-pub fn refresh(key: &str, profiles: Vec<PathBuf>) -> Result<Receipt> {
+pub fn refresh(key: &str, revision: &str, profiles: Vec<PathBuf>) -> Result<Receipt> {
     let _guard = lock()?;
-    renew(load(key)?, profiles, false)
+    renew(reviewed(key, revision)?, profiles, false)
 }
 fn renew(r: Recipe, mut profiles: Vec<PathBuf>, automatic: bool) -> Result<Receipt> {
     let dir = path(&r.key)?;
@@ -214,7 +272,7 @@ fn require_new_expiry(
     ensure!(!automatic || !paused, "Review the paused recipe manually");
     ensure!(
         !(automatic || direct) || current > previous,
-        "Apple or local storage returned no newer profile. No installation was attempted."
+        Attention::Unchanged
     );
     Ok(())
 }
@@ -234,21 +292,46 @@ fn newer(r: &Recipe) -> Result<PathBuf> {
             let path = entry.path();
             if path.extension().is_some_and(|s| s == "mobileprovision")
                 && entry.file_type()?.is_file()
-                && let Ok(next) =
-                    sign::candidate(&path, &r.options.identity, &r.device, &r.team, &r.bundle_id)
-                && next > expires
             {
-                best = Some(path);
-                expires = next;
+                match sign::candidate(&path, &r.options.identity, &r.device, &r.team, &r.bundle_id)
+                {
+                    Ok(next) if next > expires => {
+                        best = Some(path);
+                        expires = next;
+                    }
+                    Err(error) if error.is::<Attention>() => return Err(error),
+                    _ => {}
+                }
             }
         }
     }
-    best.context("Renew the development profile in Xcode")
+    best.ok_or_else(|| Attention::Unchanged.into())
 }
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub(crate) enum Attention {
+    #[error("Unlock the login Keychain and allow IPAly to access its saved session.")]
+    Unlock,
+    #[error("Sign in again using your selected authentication provider.")]
+    SignIn,
+    #[error("Provider setup changed. Sign out, review your selected provider and sign in again.")]
+    Provider,
+    #[error("Apple or local storage returned no newer profile. No installation was attempted.")]
+    Unchanged,
+    #[error("Signing tool timed out. Check Keychain access before retrying.")]
+    Timeout,
+}
+
 // Keep only aggregate outcomes. Never persist raw helper errors, account
 // details, app identifiers, device names or provisioning metadata here.
 #[derive(Serialize, Deserialize, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
 struct CheckSummary {
+    needs_unlock: usize,
+    sign_in: usize,
+    provider_changed: usize,
+    unchanged: usize,
+    timed_out: usize,
+    unreadable: usize,
     checked_at: u64,
     refreshed: usize,
     disconnected: usize,
@@ -265,8 +348,25 @@ fn write_summary(dir: &Path, summary: &CheckSummary) -> Result<()> {
     Ok(())
 }
 
+// The interaction guard applies only to this process. Do not start
+// external signing tools if the default Keychain is locked or unavailable.
+fn default_keychain_unlocked() -> bool {
+    unsafe extern "C" {
+        fn SecKeychainGetStatus(keychain: *const std::ffi::c_void, status: *mut u32) -> i32;
+    }
+    const UNLOCKED: u32 = 1;
+    let mut status = 0;
+    // SAFETY: Security.framework accepts null for the default Keychain.
+    // The out parameter points to a live SecKeychainStatus (UInt32).
+    let result = unsafe { SecKeychainGetStatus(std::ptr::null(), &mut status) };
+    result == 0 && status & UNLOCKED != 0
+}
+
 pub fn check_due() -> Result<()> {
     let _guard = lock()?;
+    // This guard is process-wide. Only the standalone check-due process
+    // uses it, never an interactive refresh.
+    let quiet = security_framework::os::macos::keychain::SecKeychain::disable_user_interaction();
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let mut summary = CheckSummary {
         checked_at: now,
@@ -281,7 +381,41 @@ pub fn check_due() -> Result<()> {
             return Err(error);
         }
     };
-    for r in recipes {
+    visit_due(recipes, deadline, &mut summary, |r| {
+        if !usb::reachable(&r.device, r.options.wifi_refresh)? {
+            return Ok(false);
+        }
+        ensure!(
+            quiet.is_ok() && default_keychain_unlocked(),
+            Attention::Unlock
+        );
+        let receipt = if r.options.auto_renew {
+            renew(r, vec![], true)?
+        } else {
+            let profile = newer(&r)?;
+            renew(r, vec![profile], true)?
+        };
+        ensure!(receipt.warning.is_none(), "Review saved app storage");
+        Ok(true)
+    });
+    write_summary(&root()?, &summary)?;
+    ensure!(
+        summary.failed == 0,
+        "One or more refreshes require attention. Review Saved apps."
+    );
+    Ok(())
+}
+
+fn visit_due(
+    list: Listing,
+    deadline: i64,
+    summary: &mut CheckSummary,
+    mut attempt: impl FnMut(Recipe) -> Result<bool>,
+) {
+    summary.unreadable = list.unreadable;
+    summary.failed += list.unreadable;
+    for entry in list.items {
+        let r = entry.recipe;
         if r.paused {
             summary.paused += 1;
             continue;
@@ -289,33 +423,22 @@ pub fn check_due() -> Result<()> {
         if r.expires > deadline {
             continue;
         }
-        match usb::reachable(&r.device, r.options.wifi_refresh) {
-            Ok(false) => {
-                summary.disconnected += 1;
-                continue;
-            }
-            Err(_) => {
+        match attempt(r) {
+            Ok(true) => summary.refreshed += 1,
+            Ok(false) => summary.disconnected += 1,
+            Err(error) => {
                 summary.failed += 1;
-                continue;
+                match error.downcast_ref::<Attention>() {
+                    Some(Attention::SignIn) => summary.sign_in += 1,
+                    Some(Attention::Unlock) => summary.needs_unlock += 1,
+                    Some(Attention::Provider) => summary.provider_changed += 1,
+                    Some(Attention::Unchanged) => summary.unchanged += 1,
+                    Some(Attention::Timeout) => summary.timed_out += 1,
+                    None => {}
+                }
             }
-            Ok(true) => {}
-        }
-        let result = if r.options.auto_renew {
-            renew(r, vec![], true)
-        } else {
-            newer(&r).and_then(|p| renew(r, vec![p], true))
-        };
-        match result {
-            Ok(receipt) if receipt.warning.is_none() => summary.refreshed += 1,
-            _ => summary.failed += 1,
         }
     }
-    write_summary(&root()?, &summary)?;
-    ensure!(
-        summary.failed == 0,
-        "One or more refreshes require attention. Review Saved apps."
-    );
-    Ok(())
 }
 
 #[derive(Serialize)]
@@ -495,6 +618,62 @@ mod tests {
         assert!(super::require_new_expiry(true, true, true, 100, 101).is_err());
         assert!(super::require_new_expiry(false, false, true, 100, 100).is_ok());
     }
+    #[test]
+    fn due_checks_continue_after_local_failures_and_report_safe_recovery() -> anyhow::Result<()> {
+        use super::*;
+        let rows = |count: usize| -> anyhow::Result<Listing> {
+            let mut list = Listing {
+                unreadable: 1,
+                ..Default::default()
+            };
+            for i in 0..count {
+                let recipe = serde_json::from_value(serde_json::json!({
+                    "key":"fake","device":"fixture","bundle_id":"org.example","team":"TEST",
+                    "expires":if i == 0 { 900 } else { 100 },"paused":i == 1,"options":{
+                    "identity":"fake","device":"fixture","separate":false,"remove_extensions":false},
+                    "digest":"example","source_digest":"example","libraries":[],"profiles":1
+                }))?;
+                list.items.push(Entry {
+                    recipe,
+                    revision: String::new(),
+                });
+            }
+            Ok(list)
+        };
+        let mut summary = CheckSummary::default();
+        let mut failures = [
+            Attention::SignIn,
+            Attention::Unlock,
+            Attention::Unchanged,
+            Attention::Provider,
+            Attention::Timeout,
+        ]
+        .into_iter();
+        visit_due(rows(8)?, 200, &mut summary, |r| {
+            assert!(!r.paused && r.expires < 200);
+            match failures.next() {
+                Some(e) => Err(e.into()),
+                None => Ok(true),
+            }
+        });
+        assert_eq!(
+            (summary.refreshed, summary.paused, summary.failed),
+            (1, 1, 6)
+        );
+        assert_eq!(
+            (
+                summary.sign_in,
+                summary.needs_unlock,
+                summary.unchanged,
+                summary.provider_changed,
+                summary.timed_out
+            ),
+            (1, 1, 1, 1, 1)
+        );
+        assert!(!serde_json::to_string(&summary)?.contains("fixture"));
+        Ok(())
+    }
+
     #[test]
     fn unsafe_key() {
         assert!(super::path("../other").is_err())

@@ -19,7 +19,7 @@ struct Inspection: Decodable {
         let frameworks, libraries: [String]
     }
     struct Plan: Decodable {
-        let ids_requested, warnings: [String]
+        let ids_requested, warnings, blockers, retained: [String]
         let new_registrations_max: Int?
         let profile_warning_paths: [String: String]
         func visibleWarnings(removing paths: Set<String>) -> [String] {
@@ -29,11 +29,31 @@ struct Inspection: Decodable {
             }
         }
     }
+    let ipa_digest: String?
     let inventory: Inventory
     let plan: Plan
     let inspection_ms: Double
 }
+struct PhoneReview: Decodable {
+    let installed_build: String?
+    let storage_warning: Bool
+}
+struct PermissionReview: Decodable {
+    let component: String
+    let retained, changed, unavailable: [String]
+    var needsReview: Bool { !changed.isEmpty || !unavailable.isEmpty }
+    var summary: String {
+        var lines = [component]
+        for (name, labels) in [("Unavailable", unavailable), ("Changed", changed), ("Retained", retained)] where !labels.isEmpty {
+            lines.append(name + " · " + labels.joined(separator: ", "))
+        }
+        return lines.joined(separator: "\n")
+    }
+}
 struct Review: Decodable {
+    let permissions: [PermissionReview]
+    let selected_build: String?
+    let inspected, retained: [String]
     let team, digest, input_digest, bundle_id: String
     let removed: [String]
     let new_registrations: Int
@@ -46,11 +66,18 @@ struct Schedule: Decodable {
     struct CheckSummary: Decodable {
         let checked_at: TimeInterval
         let refreshed, disconnected, failed, paused: Int
+        let needs_unlock, sign_in, provider_changed, unchanged, timed_out, unreadable: Int?
         var outcome: String {
             var labels = [String]()
             if refreshed > 0 { labels.append("\(refreshed) refreshed") }
             if disconnected > 0 { labels.append("\(disconnected) waiting for a device") }
             if failed > 0 { labels.append("\(failed) need attention") }
+            if (needs_unlock ?? 0) > 0 { labels.append("Unlock Keychain") }
+            if (sign_in ?? 0) > 0 { labels.append("Sign in again") }
+            if (provider_changed ?? 0) > 0 { labels.append("Provider setup changed · sign out and review Settings") }
+            if (unchanged ?? 0) > 0 { labels.append("Profile expiry unchanged") }
+            if (timed_out ?? 0) > 0 { labels.append("Signing timed out · check Keychain") }
+            if (unreadable ?? 0) > 0 { labels.append("Unreadable saved data") }
             if paused > 0 { labels.append("\(paused) paused") }
             return labels.isEmpty ? "No apps due" : labels.joined(separator: " · ")
         }
@@ -62,17 +89,28 @@ struct DevelopmentApp: Decodable, Identifiable {
     let build: String?
     var id: String { bundle_id }
 }
+struct RecipeListing: Decodable {
+    let items: [Recipe]
+    let unreadable: Int
+}
 struct Recipe: Decodable, Identifiable {
     struct Choices: Decodable {
         let separate, remove_extensions: Bool
         let remove_paths: [String]
-        let auto_renew: Bool?
+        struct Customization: Decodable { let debug: Bool? }
+        let customization: Customization?
+        let auto_renew, wifi_refresh: Bool?
+        let personal_team: String?
         var policy: String {
-            if !remove_paths.isEmpty { return "Remove " + remove_paths.map { URL(fileURLWithPath: $0).lastPathComponent }.joined(separator: ", ") }
-            return remove_extensions ? "Remove all" : (separate ? "Separate profiles" : "Main only")
+            let signing = personal_team == nil ? "Strict" : "Adapt permissions"
+            let mode = separate ? "Separate profiles" : "Main profile"
+            let names = remove_paths.map { URL(fileURLWithPath: $0).lastPathComponent }
+            let removed = remove_extensions ? "All" : (names.isEmpty ? "None" : names.joined(separator: ", "))
+            return "\(signing) · \(mode)\nRemoved extensions · \(removed)"
         }
     }
-    let key, bundle_id, device, team: String
+    let key, bundle_id, device, team, revision: String
+    let build: String?
     let options: Choices
     let paused: Bool
     let libraries: [String]

@@ -15,10 +15,30 @@ final class Workbench: ObservableObject {
     @Published var account: AccountEvent?
     @Published private(set) var accountLocked = false
     @Published var registration: ProvisionRequest?
-    @Published var teamID = "" { didSet { if teamID != oldValue && useAccount { invalidateProfiles() } } }
+    @Published var teamID = "" { didSet { if teamID != oldValue && useAccount { invalidateProfiles(); if renew { renewalNeedsReview = true } } } }
     @Published var useAccount = true { didSet { if useAccount != oldValue { invalidateProfiles(); resetOverrides(); renew = false } } }
     @Published var managed = false
-    @Published var renew = false
+    @Published var renew = false {
+        didSet { renewalNeedsReview = renew && (needsSignIn || teamID.isEmpty) }
+    }
+    private(set) var renewalNeedsReview = false
+    var confirmRenewal: (String, String) -> Bool? = { email, team in
+        let alert = NSAlert()
+        alert.messageText = "Renew profiles with Apple?"
+        alert.informativeText = "Confirm renewal for \(email) on team \(team). Local renewal instead requires newer matching profiles on this Mac. Scheduling is a separate choice."
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Renew with Apple")
+        alert.addButton(withTitle: "Use local profiles")
+        switch alert.runModal() {
+        case .alertSecondButtonReturn: return true
+        case .alertThirdButtonReturn: return false
+        default: return nil
+        }
+    }
+    var refreshChoice: String {
+        guard remember else { return "Don’t save inputs" }
+        return (useAccount && renew ? "Apple renewal" : "Local profiles") + (wifiRefresh ? " · USB or paired Wi-Fi" : " · USB only")
+    }
     @Published var file: URL? { didSet { invalidateProfiles(); renew = false; resetOverrides() } }
     @Published var inventory: Inspection?
     @Published var policy = Policy.main { didSet { if policy != oldValue && useAccount { invalidateProfiles() } } }
@@ -40,13 +60,54 @@ final class Workbench: ObservableObject {
     @Published var identity = ""
     @Published var identities = [String]()
     @Published var profiles = [URL]()
-    @Published var libraries = [URL]() { didSet { if libraries != oldValue && useAccount { invalidateProfiles() } } }
+    @Published private(set) var libraries = [URL]()
+    private var libraryDigests = [String]()
+    private var inspected: [String] {
+        guard let digest = inventory?.ipa_digest else { return [] }
+        return [digest] + libraryDigests
+    }
+    func changeLibraries(_ selection: [URL]) {
+        perform("Checking libraries…") { [self] in
+            let hashes: [String] = selection.isEmpty ? [] : try await cli.read(["library-digests"] + selection.map(\.path))
+            guard hashes.count == selection.count else { throw Failure("Check the selected libraries.") }
+            for (index, url) in selection.enumerated() {
+                if let old = libraries.firstIndex(of: url), hashes[index] != libraryDigests[old] {
+                    throw Failure("A library changed. Remove it and select it again.")
+                }
+            }
+            if useAccount { invalidateProfiles() }
+            libraryDigests = hashes
+            libraries = selection
+        }
+    }
     private var libraryArgs: [String] { libraries.flatMap { ["--library", $0.path] } }
     @Published var scheduled: Bool?
     @Published var wifiRefresh = false
     @Published var removed = Set<String>() { didSet { if removed != oldValue && useAccount { invalidateProfiles() } } }
     @Published var remember = false
-    @Published var recipes = [Recipe]()
+    @Published private(set) var recipes = [Recipe]()
+    @Published private(set) var recipeProblem = ""
+    @Published private(set) var loadingRecipes = false
+    @Published private(set) var unreadableRecipes = 0
+    private var listGeneration = 0
+    func reloadRecipes() async {
+        listGeneration &+= 1
+        let generation = listGeneration
+        loadingRecipes = true
+        defer { if generation == listGeneration { loadingRecipes = false } }
+        do {
+            let listing: RecipeListing = try await cli.read(["refresh-list", "--report"])
+            guard generation == listGeneration else { return }
+            recipes = listing.items
+            unreadableRecipes = listing.unreadable
+            recipeProblem = ""
+        } catch {
+            guard generation == listGeneration else { return }
+            recipes = []
+            unreadableRecipes = 0
+            recipeProblem = "Couldn’t load saved apps. " + error.localizedDescription
+        }
+    }
     @Published var openAfterInstall = true
     @Published var matchInstalled = false { didSet { if matchInstalled != oldValue { invalidateProfiles() } } }
     @Published var adapt = true { didSet { if adapt != oldValue && useAccount { invalidateProfiles(); resetOverrides() } } }
@@ -115,16 +176,22 @@ final class Workbench: ObservableObject {
 
     var extensions: [Inspection.Component] { inventory?.inventory.extensions ?? [] }
     var kept: [Inspection.Component] { extensions.filter { !removed.contains($0.path) } }
-    var expectedIDs: [String] {
-        let bundles = policy == .separate ? kept : []
-        return [inventory?.inventory.app.info.bundle_id].compactMap { $0 } + bundles.compactMap { $0.info.bundle_id }
-    }
+    var expectedIDs: [String] { inventory?.plan.ids_requested ?? [] }
 
     func chooseExtensions(removing selection: Set<String>, separate: Bool = false) {
-        removed = selection
-        policy = kept.isEmpty ? .strip : (separate ? .separate : .main)
-        problem = ""
-        message = ""
+        guard let file, let inventory else { return }
+        let next: Policy = selection.count == extensions.count ? .strip : (separate ? .separate : .main)
+        perform("Checking extension selection…") { [self] in
+            let args = ["plan", file.path, "--mode", next.mode, "--json", "--snapshot"] + selection.sorted().flatMap { ["--remove-extension", $0] }
+            let updated: Inspection = try await cli.read(args)
+            guard updated.ipa_digest == inventory.ipa_digest else {
+                self.inventory = nil
+                throw Failure("The IPA changed. Open it again.")
+            }
+            removed = selection
+            policy = next
+            self.inventory = updated
+        }
     }
 
     var sharesProfile: Bool { useAccount && adapt && policy == .main && !kept.isEmpty }
@@ -134,30 +201,71 @@ final class Workbench: ObservableObject {
         return inventory.inventory.extensions.contains { !removed.contains($0.path) }
     }
 
-    var readyForRegistration: Bool {
-        guard useAccount, let inventory else { return false }
-        return account?.event == "ready" && account?.expired != true && !requiresExtensionDecision && !teamID.isEmpty && (useMac ? macAvailable : device != nil) && inventory.plan.new_registrations_max != nil && (policy != .separate || expectedIDs.count == kept.count + 1)
+    var selectionValid: Bool {
+        guard let plan = inventory?.plan else { return false }
+        return plan.blockers.isEmpty && plan.new_registrations_max != nil && plan.retained == kept.map(\.path)
     }
 
+    var readyForRegistration: Bool {
+        guard selectionValid, useAccount else { return false }
+        return account?.event == "ready" && account?.expired != true && !requiresExtensionDecision && !teamID.isEmpty && (useMac ? macAvailable : device != nil)
+    }
+
+    var providerChanged: Bool { useAccount && account?.provider_changed == true }
     var needsSignIn: Bool { useAccount && (account == nil || account?.expired == true) }
+    var exportBlocked: Bool { matchInstalled && useAccount && adapt && !useMac }
+    private var exportDestination: URL?
+    var chooseExport: (URL, String) -> URL? = { file, identifier in
+        let panel = NSSavePanel()
+        panel.message = "Export bundle ID \(identifier). Any account changes require separate approval."
+        panel.nameFieldStringValue = file.deletingPathExtension().lastPathComponent + "-signed.ipa"
+        if let type = UTType(filenameExtension: "ipa") { panel.allowedContentTypes = [type] }
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+    var confirmPermissions: ([PermissionReview]) -> Bool = { reports in
+        let alert = NSAlert()
+        alert.messageText = "Review permission changes"
+        alert.informativeText = "These changes apply to the signed copy. A retained permission still needs testing on the device. Cancel stops signing. Previously approved Apple Account changes remain."
+        let details = NSHostingView(rootView: ScrollView {
+            Text(reports.map(\.summary).joined(separator: "\n\n"))
+                .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+        }.frame(width: 380, height: 190))
+        details.frame.size = details.fittingSize
+        alert.accessoryView = details
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Continue signing")
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
+    var confirmLocalUpdate: (String) -> Bool = { details in
+        let alert = NSAlert()
+        alert.messageText = "Update the installed app?"
+        alert.informativeText = details
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Update")
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
     var primaryAction: SigningAction { useMac ? .macInstall : (!useAccount && device == nil ? .export : .install) }
     var actionHint: String {
         if inventory == nil { return "" }
+        if !selectionValid { return "Check App details for unsupported components or invalid IDs." }
         if !useMac && device == nil && useAccount { return usbIssue.isEmpty ? "Connect and unlock your iPhone." : usbIssue }
         if requiresExtensionDecision { return "Choose separate profiles or remove extensions." }
+        if providerChanged { return "Provider setup changed. Sign out in Settings and review the provider." }
         if needsSignIn { return accountLocked ? "Start will unlock your saved account." : "Sign in when prompted to continue." }
         if useAccount && teamID.isEmpty { return "Choose a development team." }
         if !useAccount && !configured { return "Choose an identity and profiles in Settings." }
         if !configured && !readyForRegistration { return "Check the app and extension IDs." }
         if primaryAction == .export { return "Choose where to save your signed IPA." }
-        if matchInstalled && useAccount && adapt && !useMac { return "Update the installed team-suffixed ID only." }
+        if matchInstalled && useAccount && adapt && !useMac { return "Update only. Turn off Match installed team suffix to export." }
         if !selectedSuffix.isEmpty { return "Separate copy · " + (targetIDs.first ?? selectedSuffix) }
         if sharesProfile { return "One App ID. Some extensions may not work." }
         return useMac ? "You’ll confirm before replacing a matching Mac app." : "You’ll review any matching app before updating."
     }
 
     var canStart: Bool {
-        guard inventory != nil, !requiresExtensionDecision else { return false }
+        guard selectionValid, !providerChanged, !requiresExtensionDecision else { return false }
         if !useAccount { return configured }
         return (useMac || device != nil) && (needsSignIn || readyForRegistration || configured)
     }
@@ -167,6 +275,7 @@ final class Workbench: ObservableObject {
         if useAccount && accountLocked {
             perform("Unlocking account…") { [self] in
                 setAccount(try await cli.read(["account", "status"]))
+                if providerChanged { return }
                 if needsSignIn { requestLogin = true }
                 else if readyForRegistration { try await proceed(primaryAction) }
             }
@@ -175,7 +284,7 @@ final class Workbench: ObservableObject {
     }
 
     func start(_ action: SigningAction) {
-        guard registration == nil, inventory != nil, action == primaryAction || action == .export else { return }
+        guard registration == nil, selectionValid, action == primaryAction || action == .export else { return }
         guard configured || readyForRegistration else { return }
         perform("Checking app…", cancellable: true) { [self] in
             try await proceed(action)
@@ -183,7 +292,26 @@ final class Workbench: ObservableObject {
     }
 
     private func proceed(_ action: SigningAction) async throws {
-        guard inventory != nil else { return }
+        guard !inspected.isEmpty else { throw Failure("Inspect the IPA again.") }
+        if action == .export {
+            exportDestination = nil
+            guard !exportBlocked else { throw Failure("Turn off Match installed team suffix to export the original ID.") }
+            guard let file, let id = targetIDs.first, let url = chooseExport(file, id) else {
+                message = "Cancelled."
+                return
+            }
+            guard !FileManager.default.fileExists(atPath: url.path) else {
+                throw Failure("Choose a new filename. Existing files are protected.")
+            }
+            exportDestination = url
+        }
+        if action == .install && useAccount && remember && renew && renewalNeedsReview {
+            guard let email = account?.email, !teamID.isEmpty, let confirmed = confirmRenewal(email, teamID) else {
+                message = "Cancelled."
+                return
+            }
+            renew = confirmed
+        }
         if action == .install {
             guard let phone = device else { throw Failure("Reconnect your iPhone.") }
             activity = "Checking connection. Tap Trust on your iPhone if asked."
@@ -191,8 +319,6 @@ final class Workbench: ObservableObject {
             guard !cancelled, deviceID == phone.id else { return }
         }
         if action == .install && useAccount {
-            try await resolveAccount(action)
-        } else if useAccount && matchInstalled && action == .export {
             try await resolveAccount(action)
         } else if configured { try await checkSigning(action) }
         else if useAccount { try await resolveAccount(action) }
@@ -205,7 +331,10 @@ final class Workbench: ObservableObject {
     }
 
     func setAccount(_ event: AccountEvent, newLogin: Bool = false) {
-        if (newLogin || event.expired == true || event.email != account?.email || event.event != "ready") && useAccount { invalidateProfiles(); renew = false }
+        if (newLogin || event.expired == true || event.email != account?.email || event.event != "ready") && useAccount {
+            invalidateProfiles()
+            if renew { renewalNeedsReview = true }
+        }
         accountLocked = event.event == "locked"
         account = event.event == "ready" ? event : nil
         let teams = account?.teams ?? []
@@ -216,9 +345,21 @@ final class Workbench: ObservableObject {
 
     func logout() {
         perform("Signing out…") { [self] in
-            try await cli.run(["account", "logout"])
+            do {
+                try await cli.run(["account", "logout"])
+            } catch {
+                invalidateProfiles()
+                if let status: AccountEvent = try? await cli.read(["account", "status", "--quiet"]) {
+                    setAccount(status)
+                } else {
+                    account = nil
+                    accountLocked = true
+                }
+                throw error
+            }
             account = nil
-            renew = false
+            accountLocked = false
+            if renew { renewalNeedsReview = true }
             teamID = ""
             invalidateProfiles()
             message = "Signed out on this Mac."
@@ -228,6 +369,7 @@ final class Workbench: ObservableObject {
     private func registrationArgs(_ action: SigningAction) -> [String] {
         guard let file else { return [] }
         var args = [file.path, "--team", teamID, "--mode", policy.mode]
+        args += inspected.flatMap { ["--inspected", $0] }
         if adapt { args.append("--adapt") }
         if useAccount && adapt && provisionGroups { args.append("--provision-groups") }
         args += overrideArgs
@@ -247,6 +389,8 @@ final class Workbench: ObservableObject {
         activity = "Checking signing options…"
         let plan: AccountPlan = try await cli.read(["account", "resolve"] + args)
         let matching = args.contains("--match-installed")
+        guard plan.inspected == inspected, plan.selected_build == inventory?.inventory.app.info.build,
+              plan.retained == kept.map(\.path) else { throw Failure("Selected inputs changed. Open the IPA again.") }
         guard matching ? (plan.installed_build != nil && plan.personal) : plan.ids == targetIDs,
               plan.source_ids == expectedIDs, plan.ids.count == expectedIDs.count,
               (!sharesProfile || plan.personal), plan.personal ? adapt : plan.ids == targetIDs else {
@@ -254,7 +398,7 @@ final class Workbench: ObservableObject {
         }
         guard !cancelled, registrationArgs(action) == args else { return }
         if plan.requiresReview || plan.other_copy || plan.changesAccount || plan.installed_build != nil {
-            registration = ProvisionRequest(plan: plan, arguments: args, teamID: teamID, action: action)
+            registration = ProvisionRequest(plan: plan, arguments: args, teamID: teamID, action: action, refreshChoice: refreshChoice)
         } else if let result = plan.credentials {
             try await useProfiles(result, plan: plan, for: action)
         } else {
@@ -264,7 +408,7 @@ final class Workbench: ObservableObject {
 
     func approve(_ request: ProvisionRequest, allowLoginReset: Bool = false) {
         guard !busy, registration?.id == request.id, request.arguments == registrationArgs(request.action),
-              !request.plan.insufficientCapacity else { return }
+              request.refreshChoice == refreshChoice, !request.plan.insufficientCapacity else { return }
         registration = nil
         perform(request.plan.changesAccount ? "Applying approved Apple Account changes…" : "Checking the update…") { [self] in
             let result: Credentials = try await cli.read(["account", "prepare"] + request.arguments + ["--confirm", request.plan.digest])
@@ -344,8 +488,8 @@ final class Workbench: ObservableObject {
                 identity = ""
                 failures.append(error.localizedDescription)
             }
-            do { recipes = try await cli.read(["refresh-list"]) }
-            catch { recipes = []; failures.append(error.localizedDescription) }
+            await reloadRecipes()
+            if !recipeProblem.isEmpty { failures.append(recipeProblem) }
             do {
                 let status: Schedule = try await cli.read(["schedule", "status"])
                 scheduled = status.enabled
@@ -414,6 +558,7 @@ final class Workbench: ObservableObject {
         matchInstalled = false
         file = url
         libraries = []
+        libraryDigests = []
         removed = []
         profiles = []
         policy = .main
@@ -426,7 +571,7 @@ final class Workbench: ObservableObject {
         guard let file else { return }
         inventory = nil
         perform("Inspecting IPA…", cancellable: true) { [self] in
-            let result: Inspection = try await cli.read(["plan", file.path, "--mode", policy.mode, "--json"])
+            let result: Inspection = try await cli.read(["plan", file.path, "--mode", policy.mode, "--json", "--snapshot"])
             if !cancelled {
                 inventory = result
                 removed = policy == .strip ? Set(result.inventory.extensions.map(\.path)) : []
@@ -454,6 +599,10 @@ final class Workbench: ObservableObject {
         args += libraryArgs
         args += removed.sorted().flatMap { ["--remove-extension", $0] }
         let summary: Review = try await cli.read(["preflight"] + args)
+        guard summary.inspected == inspected, summary.selected_build == inventory?.inventory.app.info.build,
+              summary.retained == kept.map(\.path) else {
+            throw Failure("Selected inputs changed. Reopen the IPA and select libraries again.")
+        }
         if managed && summary.input_digest != preparedInputDigest {
             invalidateProfiles()
             throw Failure("The IPA or libraries changed since account preparation. Review registrations again.")
@@ -463,17 +612,28 @@ final class Workbench: ObservableObject {
               !managed || summary.team == teamID else {
             throw Failure("The app or signing team changed. Reopen this IPA.")
         }
+        if summary.permissions.contains(where: \.needsReview), !confirmPermissions(summary.permissions) {
+            message = "Cancelled before signing. Previously approved account changes remain."
+            return
+        }
+        var updateFrom = updateFrom
+        if !managed && action == .install {
+            let phone: PhoneReview = try await cli.read(["phone-review", deviceID, summary.team, summary.bundle_id])
+            guard !cancelled else { return }
+            if let build = phone.installed_build {
+                let storage = phone.storage_warning ? " Shared storage must remain compatible." : ""
+                let details = "\(summary.bundle_id) · \(destinationLabel)\nTeam \(summary.team)\nInstalled build \(build) → selected build \(summary.selected_build ?? "Unknown")\n\(refreshChoice)\nThe app will be updated in place.\(storage)"
+                guard confirmLocalUpdate(details) else { message = "Cancelled."; return }
+                updateFrom = build
+            }
+        }
         canCancel = false
         let exporting = action == .export
         var command = [exporting ? "export" : "install"] + args + ["--confirm", summary.digest]
         var destination: URL?
         if exporting {
-            let panel = NSSavePanel()
-            panel.nameFieldStringValue = file.deletingPathExtension().lastPathComponent + "-signed.ipa"
-            if let type = UTType(filenameExtension: "ipa") { panel.allowedContentTypes = [type] }
-            guard panel.runModal() == .OK, let url = panel.url else { return }
-            guard !FileManager.default.fileExists(atPath: url.path) else {
-                throw Failure("Choose a new filename. Existing files are protected.")
+            guard let url = exportDestination, summary.bundle_id == targetIDs.first else {
+                throw Failure("Check the export name and bundle ID again.")
             }
             destination = url
             command += ["--output", url.path]
@@ -499,7 +659,7 @@ final class Workbench: ObservableObject {
                 try old.requireClosed()
                 let alert = NSAlert()
                 alert.messageText = "Replace " + name + "?"
-                alert.informativeText = old.bundle_id + " · Installed build " + old.build + " · Selected build " + (bundle.info.build ?? "Unknown") + ". This replaces the installed app bundle. Keep a backup of important data."
+                alert.informativeText = old.bundle_id + " · Installed build " + old.build + " · Selected build " + (summary.selected_build ?? "Unknown") + ". This replaces the installed app bundle. Keep a backup of important data."
                 alert.addButton(withTitle: "Cancel")
                 alert.addButton(withTitle: "Replace").hasDestructiveAction = true
                 guard alert.runModal() == .alertSecondButtonReturn else { message = "Cancelled."; return }
@@ -507,7 +667,7 @@ final class Workbench: ObservableObject {
             }
         }
         canCancel = action == .install
-        let receipt: Receipt = try await cli.read(command, confirmTransfer: { [weak self] in self?.readyForTransfer() == true }) { [weak self] status in self?.activity = status }
+        let receipt = try await runTransfer(command, reload: action == .install)
         canCancel = false
         message = (exporting ? "Exported. " : updateFrom != nil ? "Updated. " : "Installed. ") + receipt.summary
         problem = receipt.warning ?? ""
@@ -518,22 +678,47 @@ final class Workbench: ObservableObject {
             if openAfterInstall && !launch(url) {
                 problem = "Installed, but macOS couldn’t open the app. Check its profile and compatibility."
             }
-        } else if action == .install && remember { recipes = try await cli.read(["refresh-list"]) }
+        }
+        if action == .install { appendRecipeProblem() }
+    }
+
+    private func appendRecipeProblem() {
+        if !recipeProblem.isEmpty { problem = [problem, recipeProblem].filter { !$0.isEmpty }.joined(separator: "\n") }
+    }
+
+    private func runTransfer(_ command: [String], reload: Bool) async throws -> Receipt {
+        do {
+            let receipt: Receipt = try await cli.read(command, confirmTransfer: { [weak self] in self?.readyForTransfer() == true }) { [weak self] status in self?.activity = status }
+            canCancel = false
+            if reload { await reloadRecipes() }
+            return receipt
+        } catch {
+            canCancel = false
+            if reload { await reloadRecipes() }
+            throw error
+        }
     }
 
     func manage(_ item: Recipe, forget: Bool, renew: [URL] = []) {
+        guard !loadingRecipes, recipes.contains(where: { $0.key == item.key && $0.revision == item.revision }) else {
+            problem = "Saved app changed. Review it again."
+            return
+        }
+        let args = [item.key, "--revision", item.revision]
         perform(forget ? "Removing refresh data…" : "Refreshing on the paired device…") { [self] in
             if forget {
-                try await cli.run(["forget", item.key])
+                do { try await cli.run(["forget"] + args) }
+                catch { await reloadRecipes(); throw error }
+                await reloadRecipes()
                 message = "Refresh data removed."
             } else {
                 canCancel = true
-                let receipt: Receipt = try await cli.read(["refresh", item.key] + renew.flatMap { ["--profile", $0.path] }, confirmTransfer: { [weak self] in self?.readyForTransfer() == true }) { [weak self] status in self?.activity = status }
+                let receipt = try await runTransfer(["refresh"] + args + renew.flatMap { ["--profile", $0.path] }, reload: true)
                 canCancel = false
                 message = "Refreshed. " + receipt.summary
                 problem = receipt.warning ?? ""
             }
-            recipes = try await cli.read(["refresh-list"])
+            appendRecipeProblem()
         }
     }
 }

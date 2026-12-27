@@ -1,5 +1,6 @@
 //! Local development signing for a disposable, validated staging tree.
 //! No private key leaves the Keychain. No portal calls or registrations.
+use crate::refresh::Attention;
 use anyhow::{Context, Result, bail, ensure};
 use plist::{Dictionary, Value};
 use serde::Serialize;
@@ -28,16 +29,107 @@ pub struct Summary {
     pub team: String,
     /// Earliest profile expiration, in Unix seconds.
     pub expires: i64,
+    // Preserve the established recipe digest format. The IPA and every
+    // profile that determines these derived labels are already bound.
+    #[serde(skip)]
+    pub permissions: Vec<PermissionReview>,
+}
+
+#[derive(Debug, Serialize, Clone, PartialEq, Eq)]
+pub struct PermissionReview {
+    component: String,
+    retained: Vec<&'static str>,
+    changed: Vec<&'static str>,
+    unavailable: Vec<&'static str>,
+}
+
+fn permission_review(
+    component: String,
+    source: &Dictionary,
+    claims: &Dictionary,
+    omitted: bool,
+) -> PermissionReview {
+    let mut review = PermissionReview {
+        component,
+        retained: vec![],
+        changed: vec![],
+        unavailable: vec![],
+    };
+    for (key, label) in [
+        (CONTAINERS, "App Groups"),
+        (GROUPS, "Keychain access"),
+        (PUSH, "Push notifications"),
+        (DOMAINS, "Associated domains"),
+        (MEMORY, "Increased memory"),
+        (DEBUG, "Debugger access"),
+    ] {
+        match (source.get(key), claims.get(key)) {
+            (None, None) => {}
+            (Some(before), Some(after)) if before == after => review.retained.push(label),
+            (Some(_), None) => review.unavailable.push(label),
+            (None, Some(_)) if key == GROUPS => {}
+            _ => review.changed.push(label),
+        }
+    }
+    if omitted {
+        review.unavailable.push("Other unsupported capabilities");
+    }
+    review
 }
 
 fn fingerprint(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
+// Bound pre-transfer tools independently of USB installation. Anonymous
+// files avoid pipe deadlock and never put Keychain output in diagnostics.
+fn tool_output(command: &mut Command, limit: std::time::Duration) -> Result<std::process::Output> {
+    use std::{io::Seek, process::Stdio, time::Instant};
+    let mut stdout = tempfile::tempfile()?;
+    let mut stderr = tempfile::tempfile()?;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?)
+        .spawn()?;
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() < limit => {
+                std::thread::sleep(std::time::Duration::from_millis(10))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Attention::Timeout.into());
+            }
+        }
+    };
+    stdout.rewind()?;
+    stderr.rewind()?;
+    let mut output = std::process::Output {
+        status,
+        stdout: vec![],
+        stderr: vec![],
+    };
+    stdout.take((4 << 20) + 1).read_to_end(&mut output.stdout)?;
+    ensure!(
+        output.stdout.len() <= 4 << 20,
+        "Signing tool output too large"
+    );
+    stderr.take(65536).read_to_end(&mut output.stderr)?;
+    Ok(output)
+}
+
+const CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const SIGN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 pub fn identities() -> Result<Vec<String>> {
-    let output = Command::new(SECURITY)
-        .args(["find-identity", "-v", "-p", "codesigning"])
-        .output()?;
+    let output = tool_output(
+        Command::new(SECURITY).args(["find-identity", "-v", "-p", "codesigning"]),
+        CHECK_TIMEOUT,
+    )?;
     ensure!(
         output.status.success(),
         "Unlock your login Keychain and retry identity discovery"
@@ -268,7 +360,11 @@ fn validate(
         raw,
         prefix: prefix.into(),
         grants,
-        summary: Summary { team, expires },
+        summary: Summary {
+            team,
+            expires,
+            permissions: vec![],
+        },
     })
 }
 
@@ -628,10 +724,12 @@ impl Tools for Mac {
     fn decode(&self, bytes: &[u8]) -> Result<Dictionary> {
         let file = tempfile::NamedTempFile::new()?;
         fs::write(file.path(), bytes)?;
-        let out = Command::new(SECURITY)
-            .args(["cms", "-D", "-i"])
-            .arg(file.path())
-            .output()?;
+        let out = tool_output(
+            Command::new(SECURITY)
+                .args(["cms", "-D", "-i"])
+                .arg(file.path()),
+            CHECK_TIMEOUT,
+        )?;
         ensure!(
             out.status.success(),
             "Cannot decode profile. Supply an original Apple development profile"
@@ -639,11 +737,13 @@ impl Tools for Mac {
         dictionary(&out.stdout)
     }
     fn claims(&self, bundle: &Path) -> Result<Dictionary> {
-        let out = Command::new(CODESIGN)
-            .args(["--display", "--entitlements", "-", "--xml"])
-            .arg(bundle)
-            .env("LC_ALL", "C")
-            .output()?;
+        let out = tool_output(
+            Command::new(CODESIGN)
+                .args(["--display", "--entitlements", "-", "--xml"])
+                .arg(bundle)
+                .env("LC_ALL", "C"),
+            CHECK_TIMEOUT,
+        )?;
         if !out.status.success() {
             ensure!(
                 String::from_utf8_lossy(&out.stderr)
@@ -670,16 +770,20 @@ impl Tools for Mac {
                 .arg(ent_file.path());
         }
         ensure!(
-            command.args(paths).output()?.status.success(),
+            tool_output(command.args(paths), SIGN_TIMEOUT)?
+                .status
+                .success(),
             "Signing failed. Check Keychain access, certificate trust and the bundle executable"
         );
         ensure!(
-            Command::new(CODESIGN)
-                .args(["--verify", "--strict", "--deep"])
-                .args(paths)
-                .output()?
-                .status
-                .success(),
+            tool_output(
+                Command::new(CODESIGN)
+                    .args(["--verify", "--strict", "--deep"])
+                    .args(paths),
+                SIGN_TIMEOUT
+            )?
+            .status
+            .success(),
             "Signature verification failed"
         );
         if let Some(expected) = claims {
@@ -837,6 +941,7 @@ fn run(
     let mut seen = BTreeSet::new();
     let mut used = BTreeSet::new();
     let mut jobs = Vec::new();
+    let mut omitted = Vec::new();
     let sources = extensions
         .iter()
         .chain([&root])
@@ -844,7 +949,18 @@ fn run(
             let mut source = tools
                 .claims(path)
                 .with_context(|| format!("Inspect {:?}", path.file_name()))?;
-            source.remove(DEBUG);
+            let debugger = source
+                .remove(DEBUG)
+                .and_then(|v| v.as_boolean())
+                .unwrap_or(false);
+            let dropped = policy.personal_team.is_some()
+                && source.keys().any(|k| {
+                    !matches!(
+                        k.as_str(),
+                        APP_ID | TEAM | GROUPS | CONTAINERS | PUSH | DOMAINS | MEMORY
+                    )
+                });
+            omitted.push((debugger, dropped));
             if policy.personal_team.is_some() {
                 source.retain(|key, _| {
                     matches!(
@@ -872,7 +988,9 @@ fn run(
             .collect(),
         previous: policy.previous,
     };
-    for (path, source) in extensions.iter().chain([&root]).zip(&sources) {
+    for ((path, source), (debugger, dropped)) in
+        extensions.iter().chain([&root]).zip(&sources).zip(omitted)
+    {
         let id = bundle_id(path)?;
         ensure!(seen.insert(id.clone()), "Duplicate signing identifier {id}");
         if path != &root {
@@ -926,6 +1044,17 @@ fn run(
             && let Some((previous, allow_reset)) = policy.previous
         {
             previous.retain(profile, &mut claims, allow_reset)?;
+        }
+        let mut original = source.clone();
+        if debugger {
+            original.insert(DEBUG.into(), true.into());
+        }
+        let review = permission_review(id, &original, &claims, dropped);
+        if !review.retained.is_empty()
+            || !review.changed.is_empty()
+            || !review.unavailable.is_empty()
+        {
+            summary.permissions.push(review);
         }
         jobs.push((path, profile, claims));
     }
@@ -1029,6 +1158,56 @@ mod tests {
             Ok(())
         }
     }
+    #[test]
+    fn permission_reports_are_component_specific_and_exclude_raw_values() -> Result<()> {
+        let mut host = Dictionary::new();
+        host.insert(
+            CONTAINERS.into(),
+            Value::Array(vec!["group.fixture".into()]),
+        );
+        host.insert(PUSH.into(), "development".into());
+        let approved = permission_review("org.example".into(), &host, &host, false);
+        assert_eq!(approved.retained, ["App Groups", "Push notifications"]);
+        let lost = permission_review("org.example.share".into(), &host, &Dictionary::new(), true);
+        assert_eq!(
+            lost.unavailable,
+            [
+                "App Groups",
+                "Push notifications",
+                "Other unsupported capabilities"
+            ]
+        );
+        let mut subset = host.clone();
+        subset.insert(CONTAINERS.into(), Value::Array(vec!["group.other".into()]));
+        let changed = permission_review("org.example.widget".into(), &host, &subset, false);
+        assert_eq!(changed.changed, ["App Groups"]);
+        let report = serde_json::to_string(&[approved, lost, changed])?;
+        assert!(
+            report.contains("org.example.share")
+                && !report.contains("group.fixture")
+                && !report.contains("development")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pretransfer_timeout_reaps_tool_and_next_check_can_run() -> Result<()> {
+        let stalled = tool_output(
+            Command::new("/bin/sleep").arg("3"),
+            Duration::from_millis(30),
+        )
+        .unwrap_err();
+        assert_eq!(
+            stalled.downcast_ref::<Attention>(),
+            Some(&Attention::Timeout)
+        );
+        assert_eq!(
+            tool_output(Command::new("/bin/echo").arg("ready"), CHECK_TIMEOUT)?.stdout,
+            b"ready\n"
+        );
+        Ok(())
+    }
+
     #[test]
     fn adaptation_requires_explicit_capability_grants_and_opt_in_debug() -> Result<()> {
         let fake = Fake::default();

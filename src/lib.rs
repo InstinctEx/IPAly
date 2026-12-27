@@ -284,42 +284,74 @@ pub struct Plan {
     pub new_registrations_min: u32,
     pub new_registrations_max: Option<usize>,
     pub remaining_capacity: Option<u32>,
+    pub retained: Vec<String>,
+    pub blockers: Vec<String>,
     pub profile_warning_paths: BTreeMap<usize, String>,
     pub warnings: Vec<String>,
 }
 pub fn plan(inv: &Inventory, mode: Mode) -> Plan {
-    let mut warnings = inv.warnings.clone();
+    plan_selection(inv, mode, &[])
+}
+
+pub fn plan_selection(inv: &Inventory, mode: Mode, removed: &[String]) -> Plan {
+    let mut warnings = inv
+        .warnings
+        .iter()
+        .filter(|w| {
+            !removed.iter().any(|p| {
+                w.starts_with(&format!("{p}:")) || w.as_str() == format!("Missing {p}/Info.plist")
+            })
+        })
+        .cloned()
+        .collect::<Vec<_>>();
     let mut profile_warning_paths = BTreeMap::new();
+    let mut blockers = vec![];
     let mut ids = vec![];
     let mut complete = true;
+    let mut retained = vec![];
+    let mut all_ids = vec![];
     for b in std::iter::once(&inv.app).chain(&inv.extensions) {
-        if mode == Mode::MainOnly && b.path != inv.app.path {
+        let extension = b.path != inv.app.path;
+        if extension {
+            if removed.contains(&b.path) {
+                continue;
+            }
+            retained.push(b.path.clone());
+        }
+        let requested = !extension || mode == Mode::SeparateProfiles;
+        all_ids.push(b.info.bundle_id.clone().unwrap_or_default());
+        if let Err(reason) = portal::validate_bundle_ids(&all_ids) {
+            let problem = format!("{} · {reason}", b.path);
+            blockers.push(problem.clone());
+            warnings.push(problem);
+            if requested {
+                complete = false;
+            }
+            // Keep checking independent children against the valid parent.
+            if extension {
+                all_ids.pop();
+            }
+        } else if requested {
+            ids.push(all_ids.last().unwrap().clone());
+        }
+        if !requested {
             profile_warning_paths.insert(warnings.len(), b.path.clone());
             warnings.push(format!(
                 "{} may have reduced functionality with the main profile",
                 b.label()
             ));
-            continue;
-        }
-        match &b.info.bundle_id {
-            Some(id)
-                if id.split('.').all(|s| {
-                    !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
-                }) && !ids.contains(id) =>
-            {
-                ids.push(id.clone())
-            }
-            _ => {
-                complete = false;
-                warnings.push(format!("{} needs a valid, distinct bundle ID", b.path))
-            }
         }
     }
     for path in &inv.unknown {
-        warnings.push(format!("Unrecognized component excluded: {path}"))
+        warnings.push(format!("Unsupported component: {path}"));
+    }
+    if !inv.nested_apps.is_empty() || !inv.unknown.is_empty() {
+        blockers.push("Unsupported nested app or component. Check App details.".into());
     }
     Plan {
         mode,
+        blockers,
+        retained,
         new_registrations_min: 0,
         new_registrations_max: complete.then_some(ids.len()),
         ids_requested: ids,

@@ -64,6 +64,24 @@ fn mac_client_info() -> Result<AnisetteClientInfo, Report> {
     })
 }
 
+fn profile_id(profile: &AnisetteClientInfo) -> String {
+    let mut digest = Sha256::new();
+    digest.update(profile.client_info.as_bytes());
+    digest.update([0]);
+    digest.update(profile.user_agent.as_bytes());
+    hex::encode(digest.finalize())
+}
+
+/// Offline check for the providers that bind provisioning to this Mac's
+/// software versions. Advertised profiles are still checked on connection.
+pub fn saved_profile_matches(bytes: &[u8], mac_profile: bool) -> Result<bool, Report> {
+    let Ok(state) = plist::from_bytes::<AnisetteState>(bytes) else {
+        return Ok(false);
+    };
+    Ok(state.is_provisioned()
+        && (!mac_profile || state.profile_id.as_deref() == Some(&profile_id(&mac_client_info()?))))
+}
+
 #[derive(Deserialize)]
 struct SyncResponse {
     result: String,
@@ -419,11 +437,7 @@ impl RemoteV3AnisetteProvider {
             bail!("Local authentication state needs reset");
         }
         let profile = self.get_client_info().await?;
-        let mut digest = Sha256::new();
-        digest.update(profile.client_info.as_bytes());
-        digest.update([0]);
-        digest.update(profile.user_agent.as_bytes());
-        let profile_id = hex::encode(digest.finalize());
+        let profile_id = profile_id(&profile);
         if self.state.is_none() {
             self.state = Some(
                 match self

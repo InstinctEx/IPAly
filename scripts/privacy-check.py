@@ -41,14 +41,17 @@ PRIVATE_SUFFIX = {".p7b", ".p7c", ".csr", ".jks", ".keystore", ".ipa", ".p12", "
 # with synthetic data, inspect them and remove metadata before changing a pin.
 REVIEWED_IMAGES = {
     "docs/images/refresh.png": {
+        "c99d964d7720d97b729e16107b03f938308017a76d23b362e12bf0453edadb4f",
         "b5ada5b64a38ad674d2460a2825b6ed4e3e52c7ef7d1a71a2f5d51fd3da85e6e",
     },
     "docs/images/iphone.png": {
+        "0acffd0d2f62453b9f951b71729e17da2e326a447a70fcde8fd8dc6d0a5de6ca",
         "245bb83c5a6be7ceb8311fc14fb5a3a16cecebac4146078aaeaad0e5a8fb87d4",
         "8b389cad6958d6bf2b7f762e4443468fcb481300d9a92f067f2fa35ccc747d94",
         "c8370737ee1f0aea4251d015d25095c2d9a937d97bd9457404343d66a71ea11d",
     },
     "docs/images/mac.png": {
+        "304ba4bf9f6343103a9eb50b5fd2c39a8b7933afc688a2f6a9630bc1dd3404a0",
         "bdc53b7fb165d78b00a357c883e3ea1f445beb14cb942a11d297eb6425a444df",
         "f714fc15cfab149902944efc5d817e04dea658d9ff761bb31961dbf7631c93ff",
         "ffcefb0f756dcc44c3c8153a48b5cb17408637801f64b9df6e013fb618e15412",

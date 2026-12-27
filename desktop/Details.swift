@@ -10,14 +10,13 @@ struct Inputs: View {
                 Text(title).fontWeight(.medium)
                 Spacer()
                 Button("Add…") {
-                    for url in model.choose(ext, multiple: true, title: title) where !urls.contains(url) {
-                        urls.append(url)
-                    }
+                    let additions = model.choose(ext, multiple: true, title: title).filter { !urls.contains($0) }
+                    if !additions.isEmpty { urls += additions }
                 }.accessibilityLabel("Add \(title)")
             }
             ForEach(urls, id: \.self) { url in
                 HStack {
-                    Text(url.lastPathComponent).lineLimit(1).truncationMode(.middle).help(url.path)
+                    Text(url.lastPathComponent).lineLimit(2).truncationMode(.middle).help(url.path).textSelection(.enabled)
                     Spacer()
                     Button { urls.removeAll { $0 == url } } label: { Image(systemName: "minus.circle") }
                         .buttonStyle(.plain).accessibilityLabel("Remove \(url.lastPathComponent)")
@@ -29,7 +28,7 @@ struct Inputs: View {
 
 struct InventoryCard: View {
     let result: Inspection
-    let policy: Policy
+    let useAccount: Bool
     let removed: Set<String>
     var body: some View {
         let inv = result.inventory
@@ -43,20 +42,23 @@ struct InventoryCard: View {
             Text("Version \(inv.app.info.version ?? "unknown")  ·  Minimum iOS \(inv.app.info.minimum_os ?? "unknown")")
                 .foregroundStyle(.secondary)
             Divider()
-            let retained = inv.extensions.filter { !removed.contains($0.path) }
-            let count = 1 + (policy == .separate ? retained.count : 0)
-            LabeledContent("Potential new App IDs", value: result.plan.new_registrations_max == nil ? "Unknown" : "0–\(count)")
-            Text("Capacity is checked when you start.").font(.caption).foregroundStyle(.secondary)
+            if useAccount {
+                LabeledContent("Valid candidate IDs", value: String(result.plan.ids_requested.count))
+                LabeledContent("Potential new App IDs", value: result.plan.new_registrations_max.map { "0–\($0)" } ?? "Unknown")
+                Text("Remaining capacity is unknown until account lookup.").font(.caption)
+            } else {
+                Text("Local profiles use existing IDs. No registrations.")
+            }
             ForEach(inv.extensions, id: \.path) { item in
                 LabeledContent(item.title, value: removed.contains(item.path) ? "Removed from copy" : item.info.bundle_id ?? "Unknown ID")
             }
             DisclosureGroup("\(inv.frameworks.count) \(inv.frameworks.count == 1 ? "framework" : "frameworks") · \(inv.libraries.count) \(inv.libraries.count == 1 ? "library" : "libraries")") {
                 ForEach(inv.frameworks + inv.libraries, id: \.self) { Text($0).font(.caption) }
             }
-            let warnings = result.plan.visibleWarnings(removing: policy == .separate ? Set(inv.extensions.map(\.path)) : removed)
+            let warnings = result.plan.warnings
             ForEach(warnings.indices, id: \.self) { index in
                 Label(warnings[index], systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(.primary)
             }
         }.textSelection(.enabled).padding(18).background(.background, in: RoundedRectangle(cornerRadius: 14))
     }
@@ -67,16 +69,22 @@ struct LibrarySheet: View {
     @Environment(\.dismiss) var dismiss
     @LocalState private var selected: Recipe?
     @LocalState private var forget = false
-    @LocalState private var renewed = [URL]()
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Saved apps").font(.title.bold())
-            Text("Reconnect your original device. Choose replacement profiles below for a manual update.")
+            Text("Reconnect the original device. Review a saved app to choose replacement profiles.")
                 .foregroundStyle(.secondary)
             ScheduledStatus(model: model)
             Text("Within 48 hours of expiry, opted-in apps can renew their existing profiles using your Apple Account. Connect via USB or authorized Wi-Fi. Apps using local profiles need a newer matching profile.")
                 .font(.caption).foregroundStyle(.secondary)
-            if model.recipes.isEmpty {
+            if model.unreadableRecipes > 0 {
+                Label("\(model.unreadableRecipes) unreadable saved app(s) skipped. Their files were left untouched.", systemImage: "exclamationmark.triangle")
+            }
+            if model.loadingRecipes { ProgressView("Loading saved apps…") }
+            else if !model.recipeProblem.isEmpty {
+                Text(model.recipeProblem)
+                Button("Try again") { Task { await model.reloadRecipes() } }
+            } else if model.recipes.isEmpty && model.unreadableRecipes == 0 {
                 ContentUnavailableView("No saved apps", systemImage: "clock", description: Text("Enable Save inputs for refresh before installing."))
             } else {
                 List(model.recipes) { recipe in
@@ -87,26 +95,66 @@ struct LibrarySheet: View {
                             Label("Apple Account renewal", systemImage: "person.crop.circle")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
-                        if recipe.paused { Text("Paused · refreshing can reinstall an older saved version.").foregroundStyle(.orange) }
+                        if recipe.paused { Text("Paused · refreshing can reinstall an older saved version.").foregroundStyle(.primary) }
                         HStack {
-                            Button("Refresh…") { forget = false; selected = recipe }
-                            Button("Forget…") { forget = true; selected = recipe }
+                            Button("Refresh…") { forget = false; selected = recipe }.accessibilityLabel("Refresh " + recipe.bundle_id)
+                            Button("Forget…") { forget = true; selected = recipe }.accessibilityLabel("Forget " + recipe.bundle_id)
                         }
                     }.padding(.vertical, 6)
                 }
-                Inputs(title: "Replacement profiles · main first", ext: "mobileprovision", urls: $renewed, model: model)
             }
             HStack { Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.cancelAction) }
         }.frame(width: 480, height: 550).padding(24)
-        .alert(forget ? "Delete local refresh data?" : "Sign and reinstall?", isPresented: Binding(get: { selected != nil }, set: { if !$0 { selected = nil } }), presenting: selected) { item in
-            Button(forget ? "Forget" : "Refresh", role: forget ? .destructive : nil) {
-                dismiss()
-                model.manage(item, forget: forget, renew: renewed)
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: { item in
-            Text("\(item.bundle_id) on device …\(item.device.suffix(6)). " + (forget ? "The installed app stays on your device." : "Team \(item.team) · \(item.options.policy). Added libraries: \(item.libraries.isEmpty ? "None" : item.libraries.joined(separator: ", ")). Uses \(renewed.isEmpty ? (item.options.auto_renew == true ? "Apple Account" : "saved") : "replacement") profiles. No new registrations. \(item.paused ? "May restore an older version and resume automatic refresh." : "")"))
+        .task { await model.reloadRecipes() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            Task { await model.reloadRecipes() }
         }
+        .sheet(item: $selected) { item in
+            RecipeReview(model: model, item: item, forget: forget) { profiles in
+                selected = nil
+                dismiss()
+                model.manage(item, forget: forget, renew: profiles)
+            }.id(item.revision)
+        }
+    }
+}
+
+private struct RecipeReview: View {
+    @ObservedObject var model: Workbench
+    let item: Recipe
+    let forget: Bool
+    let confirm: ([URL]) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @LocalState private var renewed = [URL]()
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(forget ? "Delete local refresh data?" : "Sign and reinstall?").font(.title2.bold())
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(item.bundle_id).font(.headline)
+                    Text("Build \(item.build ?? "Unknown") · Team \(item.team) · Device …\(item.device.suffix(6))")
+                    Text("Expires \(Date(timeIntervalSince1970: item.expires).formatted())")
+                    if forget {
+                        Text("Delete this app’s saved inputs and stop its refreshes. The installed app stays on your device.")
+                    } else {
+                        Text(item.options.policy)
+                        LabeledContent("Debugger attachment", value: item.options.customization?.debug == true ? "Requested" : "Off")
+                        LabeledContent("Connection", value: item.options.wifi_refresh == true ? "USB or paired Wi-Fi" : "USB only")
+                        LabeledContent("Saved renewal", value: item.options.auto_renew == true ? "Apple Account" : "Local profiles")
+                        Text("Libraries · " + (item.libraries.isEmpty ? "None" : item.libraries.joined(separator: ", ")))
+                        if item.paused { Label("May restore an older version and resume scheduled refresh.", systemImage: "exclamationmark.triangle") }
+                        Text("No new registrations. To change saved settings, reopen the IPA and update with Save inputs enabled.")
+                        Inputs(title: "Replacement profiles · main first", ext: "mobileprovision", urls: $renewed, model: model)
+                        Text(renewed.isEmpty ? (item.options.auto_renew == true ? "Renew with Apple now." : "Use saved profiles now.") : "Use these replacements now. Saved renewal settings stay the same.")
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            HStack {
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button(forget ? "Forget" : "Refresh", role: forget ? .destructive : nil) { confirm(renewed) }
+            }
+        }.padding(24).frame(width: 470, height: forget ? 280 : 510)
     }
 }
 
@@ -127,7 +175,7 @@ struct ExtensionSelection: View {
                 Button("Keep all") { removed = [] }
                 Button("Remove all") { removed = Set(model.extensions.map(\.path)) }
                 Spacer()
-                Text(!separate || count == 0 ? "1 App ID" : "Up to \(1 + count) App IDs").foregroundStyle(.secondary)
+                Text(model.useAccount ? "Done checks the selected IDs." : "No registrations.").foregroundStyle(.secondary)
             }
             List(model.extensions, id: \.path) { item in
                 Toggle(isOn: Binding(get: { !removed.contains(item.path) }, set: { keep in
@@ -204,12 +252,12 @@ struct SigningSettings: View {
                             if model.useAccount { Toggle("Renew profiles with Apple", isOn: $model.renew) }
                         }
                     }
-                    Inputs(title: "Custom libraries", ext: "dylib", urls: $model.libraries, model: model)
+                    Inputs(title: "Custom libraries", ext: "dylib", urls: Binding(get: { model.libraries }, set: model.changeLibraries), model: model)
                     Text("Selected libraries load when the app starts. Use trusted code only. Matching libraries replace the embedded version in the working copy.").font(.caption).foregroundStyle(.secondary)
                 }
             }.formStyle(.grouped).disabled(model.busy)
             HStack {
-                if !model.problem.isEmpty { Text(model.problem).foregroundStyle(.orange).lineLimit(3) }
+                if !model.problem.isEmpty { Text(model.problem).foregroundStyle(.primary).lineLimit(3) }
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
             }.padding([.horizontal, .bottom], 20)

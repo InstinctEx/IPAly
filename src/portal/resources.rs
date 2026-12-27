@@ -35,6 +35,7 @@ struct Certificate {
     serial: Option<String>,
     expires: Option<u64>,
     has_local_key: Option<bool>,
+    saved_apps: Option<usize>,
     status: Option<String>,
     digest: Option<String>,
 }
@@ -48,6 +49,7 @@ fn describe(
     team: &str,
     owner: &str,
     local: &[String],
+    recipes: Option<&crate::refresh::Listing>,
 ) -> Result<Certificate> {
     let fingerprint = cert
         .cert_content
@@ -59,6 +61,9 @@ fn describe(
         serial: cert.serial_number.clone().filter(|s| serial_ok(s)),
         expires: expiry(cert.expiration_date),
         has_local_key: fingerprint.as_ref().map(|id| local.contains(id)),
+        saved_apps: fingerprint
+            .as_ref()
+            .and_then(|id| recipes?.using_identity(id)),
         status: display(cert.status.as_deref()),
         digest: None,
     };
@@ -129,9 +134,10 @@ pub(super) async fn execute(
         .await
         .map_err(|_| anyhow!("Cannot list development certificates"))?;
     let local = crate::sign::identities()?;
+    let recipes = crate::refresh::list().ok();
     let mut records = raw
         .iter()
-        .map(|cert| describe(cert, &team.team_id, owner, &local))
+        .map(|cert| describe(cert, &team.team_id, owner, &local, recipes.as_ref()))
         .collect::<Result<Vec<_>>>()?;
     records.sort_by(|a, b| a.serial.cmp(&b.serial));
     if let ResourceAction::Revoke { serial, confirm } = action {
@@ -165,7 +171,7 @@ mod tests {
             status_code: None,
             expiration_date: None,
         };
-        let row = describe(&raw, "team", "account", &[])?;
+        let row = describe(&raw, "team", "account", &[], None)?;
         let digest = row.digest.clone().unwrap();
         let data = serde_json::to_string(&row)?;
         assert!(
@@ -173,26 +179,40 @@ mod tests {
         );
         let check = |row| authorize_revoke(&[row], "12AB", &digest);
         check(row)?;
-        assert!(check(describe(&raw, "team", "other", &[])?).is_err());
-        assert!(check(describe(&raw, "other", "account", &[])?).is_err());
+        let known = describe(
+            &raw,
+            "team",
+            "account",
+            &[],
+            Some(&crate::refresh::Listing::default()),
+        )?;
+        assert_eq!(known.saved_apps, Some(0));
+        assert!(check(known).is_err());
+        assert!(check(describe(&raw, "team", "other", &[], None)?).is_err());
+        assert!(check(describe(&raw, "other", "account", &[], None)?).is_err());
         assert!(
             check(describe(
                 &raw,
                 "team",
                 "account",
-                &[super::super::fingerprint(b"abc")]
+                &[super::super::fingerprint(b"abc")],
+                None
             )?)
             .is_err()
         );
         let pair = [
-            describe(&raw, "team", "account", &[])?,
-            describe(&raw, "team", "account", &[])?,
+            describe(&raw, "team", "account", &[], None)?,
+            describe(&raw, "team", "account", &[], None)?,
         ];
         assert!(authorize_revoke(&pair, "12AB", &digest).is_err());
         raw.serial_number = Some("00".into());
-        assert!(check(describe(&raw, "team", "account", &[])?).is_err());
+        assert!(check(describe(&raw, "team", "account", &[], None)?).is_err());
         raw.serial_number = None;
-        assert!(describe(&raw, "team", "account", &[])?.digest.is_none());
+        assert!(
+            describe(&raw, "team", "account", &[], None)?
+                .digest
+                .is_none()
+        );
         Ok(())
     }
 }

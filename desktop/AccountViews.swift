@@ -164,17 +164,19 @@ struct AccountPanel: View {
         VStack(alignment: .leading, spacing: 10) {
             if let email = model.account?.email {
                 HStack {
-                    Text(email).lineLimit(1).truncationMode(.middle)
+                    Text(email).lineLimit(1).truncationMode(.middle).help(email)
                     Spacer()
                     Button("Sign out…") { signOut = true }
                 }
                 if let provider = model.account?.provider {
                     LabeledContent("Anisette", value: AnisetteChoice.name(for: provider)).font(.callout)
                 }
-                if model.account?.expired == true {
+                if model.account?.provider_changed == true {
+                    Label("Provider setup changed. Sign out, review the selected provider, then sign in again.", systemImage: "exclamationmark.triangle")
+                } else if model.account?.expired == true {
                     Label("Session expired. Sign in again to prepare or renew profiles.", systemImage: "exclamationmark.triangle").font(.callout)
                 }
-                Button("Sign in again…") { signIn = true }
+                if model.account?.provider_changed != true { Button("Sign in again…") { signIn = true } }
                 Picker("Team", selection: $model.teamID) {
                     Text("Choose team").tag("")
                     ForEach(model.account?.teams ?? []) { team in
@@ -190,7 +192,6 @@ struct AccountPanel: View {
                 }
                 if model.managed {
                     Label("Profiles ready", systemImage: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
                 }
             } else {
                 if model.accountLocked {
@@ -229,24 +230,27 @@ struct RegistrationSheet: View {
                     LabeledContent("Account", value: model.account?.email ?? "")
                     LabeledContent("Team", value: request.teamID)
                     LabeledContent("Device", value: model.destinationLabel)
+                    if request.action == .install {
+                        LabeledContent("Refresh", value: request.refreshChoice)
+                    }
                     if let options = request.plan.customization {
                         if let name = options.display_name { LabeledContent("Display name", value: name) }
                         if let suffix = options.suffix { LabeledContent("Bundle suffix", value: suffix) }
                         if options.debug {
                             Label("Debugger attachment requested", systemImage: "exclamationmark.triangle")
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(.primary)
                         }
                     }
                     if request.plan.other_copy {
-                        Label("Separate installation", systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                        Label("Separate installation", systemImage: "exclamationmark.triangle").foregroundStyle(.primary)
                         Text("The installed copy uses a team suffix. The original bundle ID cannot update it or access its private logins. Cancel and choose Match installed team suffix in Settings to update that copy.").fixedSize(horizontal: false, vertical: true)
                     }
                     if let build = request.plan.installed_build {
                         LabeledContent("Installed build", value: build)
-                        LabeledContent("Selected build", value: model.inventory?.inventory.app.info.build ?? "Unknown")
+                        LabeledContent("Selected build", value: request.plan.selected_build ?? "Unknown")
                         Text("IPAly updates in place and checks login storage before signing. The app can still expire sessions.").fixedSize(horizontal: false, vertical: true)
                         if request.plan.storage_warning {
-                            Text("This app uses shared storage. If your profile can’t preserve it, the update will stop.").foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                            Text("This app uses shared storage. If your profile can’t preserve it, the update will stop.").foregroundStyle(.primary).fixedSize(horizontal: false, vertical: true)
                             Toggle("Allow this update even if it may sign me out", isOn: $allowLoginReset)
                         }
                     }
@@ -384,7 +388,7 @@ private struct AccountResources: View {
                         if let status = item.status { Text(status) }
                     }.font(.caption).foregroundStyle(.secondary)
                     HStack {
-                        Text(item.has_local_key.map { $0 ? "Signing identity on this Mac" : "No matching valid identity" } ?? "Local identity unknown")
+                        Text(item.keyStatus)
                             .font(.callout)
                         Spacer()
                         Button("Revoke…", role: .destructive) { selected = item }
@@ -414,7 +418,7 @@ private struct AccountResources: View {
                 ForEach(SectionChoice.allCases, id: \.self) { section in Text(section.rawValue).tag(section) }
             }.labelsHidden().pickerStyle(.segmented).disabled(busy)
             if !notice.isEmpty { Text(notice).foregroundStyle(.secondary) }
-            if !error.isEmpty { Text(error).foregroundStyle(.orange) }
+            if !error.isEmpty { Text(error).foregroundStyle(.primary) }
             rows.textSelection(.enabled).disabled(busy)
             Spacer(minLength: 0)
             HStack {
@@ -432,7 +436,7 @@ private struct AccountResources: View {
             Button("Cancel", role: .cancel) {}
             Button("Revoke", role: .destructive) { Task { await revoke(item) } }
         } message: { item in
-            Text("Team \(team) · \(item.name ?? "Development certificate") · Serial \(item.serial ?? ""). Other devices and apps using this certificate may stop working. This cannot be undone.")
+            Text("Team \(team) · \(item.name ?? "Development certificate") · Serial \(item.serial ?? "")\n\(item.machine_name ?? "Machine unknown") · \(expiry(item.expires))\n\(item.keyStatus)\nAffected saved apps · \(item.saved_apps.map(String.init) ?? "Unknown")\nOther devices and apps using this certificate may stop working. This cannot be undone.")
         }
     }
 }

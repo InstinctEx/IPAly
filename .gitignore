@@ -49,6 +49,13 @@ xcuserdata/
 
 # Local audit notes and developer-only files
 /CODEX_AUDIT.md
+/codex_audit.md
+/RESUME.md
+/AGENTS.md
+/handover.md
+/.agents/
+/docs/PROGRESS.md
+/docs/ui-audit.md
 *.p7b
 *.p7c
 *.p12.bak

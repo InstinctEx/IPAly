@@ -79,7 +79,7 @@ struct Workspace: View {
         .sheet(isPresented: $showInfo) {
             if let result = model.inventory {
                 VStack(alignment: .trailing) {
-                    ScrollView { InventoryCard(result: result, policy: model.policy, removed: model.removed) }
+                    ScrollView { InventoryCard(result: result, useAccount: model.useAccount, removed: model.removed) }
                     Button("Done") { showInfo = false }.keyboardShortcut(.defaultAction)
                 }.padding().frame(width: 470, height: 430)
             }
@@ -97,7 +97,7 @@ struct Workspace: View {
 
     private var dropTarget: some View {
         VStack(spacing: 10) {
-            Image(systemName: model.inventory == nil ? "shippingbox.fill" : "checkmark.seal.fill")
+            Image(systemName: model.inventory == nil ? "shippingbox.fill" : "doc.text.magnifyingglass")
                 .font(.system(size: 34, weight: .medium))
                 .foregroundStyle(.white)
                 .frame(width: 68, height: 68)
@@ -106,12 +106,12 @@ struct Workspace: View {
                 .accessibilityHidden(true)
             if let app = model.inventory?.inventory.app {
                 HStack(spacing: 6) {
-                    Text(app.title).font(.title2.bold()).lineLimit(1)
+                    Text(app.title).font(.title2.bold()).lineLimit(1).help(app.title).accessibilityLabel("Inspected " + app.title)
                     Button { showInfo = true } label: { Label("App details", systemImage: "info.circle") }
                         .buttonStyle(.plain).labelStyle(.iconOnly).foregroundStyle(.secondary)
                 }
                 Text([app.info.version, app.info.bundle_id].compactMap { $0 }.joined(separator: "  ·  "))
-                    .font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    .font(.callout).foregroundStyle(.primary).lineLimit(1).truncationMode(.middle).help(app.info.bundle_id ?? "")
             } else {
                 Text("Drop an IPA here").font(.title2.bold())
             }
@@ -147,12 +147,14 @@ struct Workspace: View {
             Text(model.useMac ? "This Mac" : model.device?.name ?? (model.devices.isEmpty ? "Connect iPhone" : "Choose iPhone"))
                 .lineLimit(1).truncationMode(.middle)
         }.fixedSize(horizontal: false, vertical: true).frame(maxWidth: 200, alignment: .trailing)
-        .accessibilityLabel("Destination")
+        .accessibilityLabel("Destination").accessibilityValue(model.destinationLabel).help(model.destinationLabel)
     }
 
     @ViewBuilder private var account: some View {
         if !model.useAccount {
             Button("Local profiles…") { showSettings = true }
+        } else if model.providerChanged {
+            Button("Review provider…") { showSettings = true }
         } else if model.needsSignIn {
             Button(model.accountLocked ? "Unlock account…" : "Sign in…") {
                 resumeLogin = false
@@ -165,7 +167,7 @@ struct Workspace: View {
             }.labelsHidden().frame(maxWidth: 200)
         } else {
             Button { showSettings = true } label: {
-                Label("Signed in", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                Label { Text("Signed in").foregroundStyle(.primary) } icon: { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }
             }.buttonStyle(.plain).help("Account settings")
         }
     }
@@ -175,8 +177,8 @@ struct Workspace: View {
             showExtensions = true
         } label: {
             let count = model.kept.count
-            let ids = model.policy == .separate ? count + 1 : 1
-            Text(model.requiresExtensionDecision ? "Choose…" : "\(count) kept · \(ids) App \(ids == 1 ? "ID" : "IDs")…")
+            let cost = model.inventory?.plan.new_registrations_max.map { "\($0) App \($0 == 1 ? "ID" : "IDs")" } ?? "IDs unknown"
+            Text(model.requiresExtensionDecision ? "Choose…" : "\(count) kept · \(model.useAccount ? cost : "Local profiles")…")
         }
     }
 
@@ -191,12 +193,15 @@ struct Workspace: View {
             } else {
                 if !model.problem.isEmpty || !model.message.isEmpty {
                     ScrollView {
-                        Text(model.problem.isEmpty ? model.message : model.problem)
-                            .foregroundStyle(model.problem.isEmpty ? Color.secondary : .orange)
-                            .textSelection(.enabled).frame(maxWidth: .infinity)
-                    }.frame(height: 44)
+                        VStack(spacing: 4) {
+                            if !model.message.isEmpty { Text(model.message) }
+                            if !model.problem.isEmpty {
+                                Label { Text(model.problem) } icon: { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange) }
+                            }
+                        }.foregroundStyle(.primary).textSelection(.enabled).frame(maxWidth: .infinity)
+                    }.frame(height: model.problem.isEmpty || model.message.isEmpty ? 48 : 92)
                 } else if !model.actionHint.isEmpty {
-                    Text(model.actionHint).font(.callout).foregroundStyle(.secondary).lineLimit(2)
+                    Text(model.actionHint).font(.callout).foregroundStyle(.primary).lineLimit(2)
                 }
                 HStack(spacing: 12) {
                     if let url = model.installedApp {
@@ -205,6 +210,8 @@ struct Workspace: View {
                         Button("Show export") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
                     } else if model.primaryAction != .export && (model.configured || model.readyForRegistration) {
                         Button("Export IPA…") { model.start(.export) }
+                            .disabled(model.exportBlocked || !model.selectionValid)
+                            .help(model.exportBlocked ? "Turn off Match installed team suffix to export." : "Choose the destination for a signed archive.")
                     }
                     if #available(macOS 26, *) {
                         startButton.buttonStyle(.glassProminent)
@@ -223,6 +230,6 @@ struct Workspace: View {
         } label: {
             Text(model.primaryAction == .export ? "Export IPA…" : "Start")
                 .font(.headline).frame(maxWidth: .infinity, minHeight: 26)
-        }.tint(.indigo).keyboardShortcut(.defaultAction).disabled(!model.canStart)
+        }.tint(Color(red: 0.26, green: 0.21, blue: 0.72)).keyboardShortcut(.defaultAction).disabled(!model.canStart)
     }
 }

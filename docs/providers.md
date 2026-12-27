@@ -1,6 +1,6 @@
 # Anisette provider comparison
 
-**Start with StikStore at `https://ani.stikstore.app`.** It passed both comparison probes from this Mac, in 4.4 and 5.0 seconds, and a separate probe from the final package. A passing probe means Apple returned its expected unknown-account status (`-20970`) after provisioning a fresh virtual identity. The user subsequently reported successful real sign-in through StikStore. A subsequent manual refresh preserved the app login. The provider response and new expiry were not independently recorded.
+**StikStore** at `https://ani.stikstore.app` is the desktop default. It passed two comparison probes and a separate packaged check. A passing probe means Apple returned its expected unknown-account status (`-20970`) after provisioning a fresh virtual identity. A complete login requires additional steps. Review [privacy and scope](#privacy-and-scope) before choosing an external provider.
 
 ## Public presets
 

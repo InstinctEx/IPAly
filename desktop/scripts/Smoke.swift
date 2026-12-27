@@ -5,7 +5,7 @@ struct Smoke {
     @MainActor static func main() async throws {
         let cli = Bridge(executable: URL(fileURLWithPath: CommandLine.arguments[1]))
         let path = CommandLine.arguments[2]
-        let main: Inspection = try await cli.read(["plan", path, "--json"])
+        let main: Inspection = try await cli.read(["plan", path, "--json", "--snapshot"])
         precondition(main.plan.ids_requested == ["org.example.app"])
         precondition(main.inventory.extensions.count == 2 && main.plan.warnings.count == 2)
         let kept = main.plan.visibleWarnings(removing: ["Payload/Example.app/Extensions/Widget.appex"])
@@ -22,7 +22,34 @@ struct Smoke {
             let _: [Recipe] = try await cli.read(["refresh-list"])
             let _: Schedule = try await cli.read(["schedule", "status"])
         }
+        let saved = try JSONDecoder().decode(Recipe.self, from: Data(#"{"key":"example","revision":"version","bundle_id":"org.example","build":"43","team":"TEST","device":"fixture","options":{"separate":true,"remove_extensions":false,"remove_paths":["PlugIns/Widget.appex"],"wifi_refresh":true,"auto_renew":true,"customization":{"debug":true}},"paused":true,"libraries":[],"expires":4000000000}"#.utf8))
+        precondition(saved.build == "43" && saved.options.policy.contains("Separate profiles") && saved.options.policy.contains("Widget.appex"))
+        precondition(saved.options.customization?.debug == true && saved.options.wifi_refresh == true && saved.options.auto_renew == true)
+        let status = try JSONDecoder().decode(Schedule.self, from: Data(#"{"enabled":true,"last":{"checked_at":100,"refreshed":1,"disconnected":0,"failed":3,"paused":1,"needs_unlock":1,"unchanged":1,"provider_changed":1}}"#.utf8))
+        for reason in ["Unlock Keychain", "expiry unchanged", "Provider setup changed"] {
+            precondition(status.last?.outcome.contains(reason) == true)
+        }
         let directory = URL(fileURLWithPath: path).deletingLastPathComponent()
+        let selector = Workbench(cli: cli)
+        for example in [URL(fileURLWithPath: path).lastPathComponent, "missing.ipa", "duplicate.ipa", "outside.ipa", "nested.ipa"] {
+            selector.open(directory.appendingPathComponent(example))
+            try await until { !selector.busy }
+            precondition(selector.extensions.count == 2)
+            selector.chooseExtensions(removing: [], separate: true)
+            try await until { !selector.busy }
+            if example == "nested.ipa" { precondition(!selector.selectionValid); continue }
+            if example == URL(fileURLWithPath: path).lastPathComponent {
+                precondition(selector.selectionValid && selector.inventory?.plan.new_registrations_max == 3)
+                continue
+            }
+            precondition(!selector.canStart && !selector.selectionValid && selector.inventory?.plan.new_registrations_max == nil)
+            selector.chooseExtensions(removing: [selector.extensions.first { $0.path.contains("Widget") }!.path], separate: true)
+            try await until { !selector.busy }
+            precondition(selector.selectionValid && selector.inventory?.plan.new_registrations_max == 2)
+            selector.chooseExtensions(removing: [], separate: true)
+            try await until { !selector.busy }
+            precondition(!selector.selectionValid)
+        }
         try await accountSmoke(directory)
         try await modelSmoke(directory, path: path, inspection: main)
         print("Desktop bridge and account smoke tests passed")
@@ -101,7 +128,13 @@ struct Smoke {
         model.inventory = inspection
         model.devices = [Device(id: "fixture", name: "Synthetic phone", version: "test")]
         model.deviceID = "fixture"
-        model.libraries = [directory.appendingPathComponent("Example.dylib")]
+        model.changeLibraries([directory.appendingPathComponent("Example.dylib")])
+        try await until { !model.busy }
+        model.file = directory.appendingPathComponent("stale.ipa")
+        model.begin()
+        try await until { !model.busy }
+        precondition(model.registration == nil && model.problem.contains("changed"))
+        model.file = directory.appendingPathComponent("changed.ipa")
         precondition(model.sharesProfile && model.readyForRegistration && model.expectedIDs.count == 1)
         model.begin()
         try await until { !model.busy }
@@ -124,14 +157,43 @@ struct Smoke {
         model.approve(matched)
         try await until { !model.busy }
         precondition(model.message.hasPrefix("Updated.") && model.problem.isEmpty)
+        precondition(model.recipes.first?.paused == true && model.unreadableRecipes == 1)
+        let before = model.recipes[0]
+        try Data().write(to: directory.appendingPathComponent("advanced"))
+        await model.reloadRecipes()
+        precondition(model.recipes[0].expires > before.expires)
+        model.manage(before, forget: true)
+        precondition(!model.busy && model.problem.contains("changed"))
+        try FileManager.default.removeItem(at: directory.appendingPathComponent("paused"))
+        let interrupted = directory.appendingPathComponent("interrupted")
+        try Data().write(to: interrupted)
+        await model.reloadRecipes()
+        precondition(!model.recipes[0].paused)
+        model.begin()
+        try await until { !model.busy }
+        model.approve(model.registration!)
+        try await until { !model.busy }
+        precondition(model.problem.contains("interrupted") && model.recipes[0].paused)
+        try FileManager.default.removeItem(at: interrupted)
+        let unavailable = directory.appendingPathComponent("unavailable")
+        model.manage(model.recipes[0], forget: false, renew: [directory.appendingPathComponent("replacement.mobileprovision")])
+        try await until { !model.busy }
+        precondition(model.message.hasPrefix("Refreshed.") && model.problem.contains("Expiry unchanged"))
+        precondition(!model.recipeProblem.isEmpty && model.recipes.isEmpty && model.problem.contains("Storage unavailable"))
+        try FileManager.default.removeItem(at: unavailable)
         model.matchInstalled = false
         model.file = directory.appendingPathComponent("changed.ipa")
         model.adapt = false
         precondition(model.requiresExtensionDecision)
         model.adapt = true
+        model.file = URL(fileURLWithPath: path)
         model.chooseExtensions(removing: [inspection.inventory.extensions[0].path], separate: true)
+        try await until { !model.busy }
+        precondition(model.inventory?.plan.new_registrations_max == 2)
         precondition(model.expectedIDs.count == 2 && model.policy == .separate)
         model.chooseExtensions(removing: Set(inspection.inventory.extensions.map(\.path)))
+        try await until { !model.busy }
+        model.file = directory.appendingPathComponent("changed.ipa")
         precondition(model.readyForRegistration)
         model.begin()
         try await until { !model.busy }
@@ -140,18 +202,32 @@ struct Smoke {
         try await until { !model.busy }
         precondition(!model.managed && model.profiles.isEmpty && model.problem.contains("changed"))
         model.file = URL(fileURLWithPath: path)
-        model.begin()
-        try await until { !model.busy }
-        guard let next = model.registration else { throw Failure(model.problem) }
+        let ready = model.account!
+        let signedOut = try JSONDecoder().decode(AccountEvent.self, from: Data(#"{"event":"empty"}"#.utf8))
+        model.setAccount(signedOut)
         model.remember = true
         model.renew = true
         model.wifiRefresh = true
+        model.setAccount(ready, newLogin: true)
+        var confirmations = 0
+        model.confirmRenewal = { _, team in
+            precondition(team == "TEST")
+            confirmations += 1
+            return confirmations == 1 ? nil : true
+        }
+        model.begin()
+        try await until { !model.busy }
+        precondition(model.message == "Cancelled." && model.renewalNeedsReview && model.registration == nil)
+        model.begin()
+        try await until { !model.busy }
+        guard let next = model.registration else { throw Failure(model.problem) }
+        precondition(confirmations == 2 && next.refreshChoice.contains("Apple") && !model.renewalNeedsReview)
         model.approve(next)
         try await until { !model.busy }
         precondition(model.scheduled == false && launches.isEmpty && model.registration == nil)
         precondition(model.message.hasPrefix("Installed.") && model.problem.isEmpty)
         let changes: [(Workbench) -> Void] = [
-            { $0.libraries = [] },
+            { $0.changeLibraries([]) },
             { $0.deviceID = "other" },
             { $0.useMac = true },
             { $0.teamID = "OTHER" },
@@ -172,7 +248,8 @@ struct Smoke {
                 model.removed = Set(inspection.inventory.extensions.map(\.path))
                 model.teamID = "TEST"
                 model.deviceID = "fixture"
-                model.libraries = [directory.appendingPathComponent("Example.dylib")]
+                model.changeLibraries([directory.appendingPathComponent("Example.dylib")])
+                try await until { !model.busy }
                 model.begin()
                 try await until { !model.busy }
                 guard let request = model.registration else { throw Failure(model.problem) }
@@ -181,9 +258,70 @@ struct Smoke {
             }
             model.renew = true
             change(model)
+            try await until { !model.busy }
             precondition(!model.configured && !model.managed && model.identity.isEmpty)
-            precondition(model.renew == [0, 1, 3, 4, 5].contains(index))
+            precondition(model.renew == [0, 1, 3, 4, 5, 8].contains(index))
+            if index == 8 { precondition(model.renewalNeedsReview) }
         }
+        let alternate = try JSONDecoder().decode(AccountEvent.self, from: Data(#"{"event":"ready","email":"other@example.invalid","teams":[{"id":"TEST","name":"Example"}]}"#.utf8))
+        for state in [#"{"event":"locked"}"#, #"{"event":"ready","expired":true}"#] {
+            model.setAccount(try JSONDecoder().decode(AccountEvent.self, from: Data(state.utf8)))
+            model.setAccount(ready)
+            precondition(model.renew && model.renewalNeedsReview)
+        }
+        model.setAccount(alternate)
+        precondition(model.renewalNeedsReview)
+        model.confirmRenewal = { email, _ in
+            precondition(email == "other@example.invalid")
+            return false
+        }
+        model.remember = true
+        model.begin()
+        try await until { !model.busy }
+        precondition(!model.renew && model.registration?.refreshChoice.contains("Local") == true)
+        model.registration = nil
+        model.setAccount(ready)
+        var exports: [String] = []
+        model.chooseExport = { _, id in exports.append(id); return nil }
+        model.matchInstalled = true
+        model.start(.export)
+        try await until { !model.busy }
+        precondition(exports.isEmpty && model.problem.contains("Turn off"))
+        model.matchInstalled = false
+        for suffix in ["", "copy"] {
+            model.bundleSuffix = suffix
+            model.start(.export)
+            try await until { !model.busy }
+            precondition(model.message == "Cancelled.")
+        }
+        precondition(exports == ["org.example.app", "org.example.app.copy"])
+        model.useAccount = false
+        model.remember = false
+        model.identity = "local"
+        model.profiles = [directory.appendingPathComponent("profile.mobileprovision")]
+        let loss = directory.appendingPathComponent("loss")
+        try Data().write(to: loss)
+        model.confirmPermissions = { reports in
+            precondition(reports.first?.summary.contains("App Groups") == true)
+            return false
+        }
+        model.begin()
+        try await until { !model.busy }
+        precondition(model.message.contains("Cancelled before signing"))
+        try FileManager.default.removeItem(at: loss)
+        var approved = false
+        model.confirmLocalUpdate = { details in
+            precondition(details.contains("42") && details.contains("43"))
+            return approved
+        }
+        model.begin()
+        try await until { !model.busy }
+        precondition(model.message == "Cancelled.")
+        approved = true
+        model.begin()
+        try await until { !model.busy }
+        precondition(model.message.hasPrefix("Updated.") && model.problem.contains("expiry"))
+        model.useAccount = true
         if model.macAvailable {
             model.useMac = true
             model.deviceID = ""
@@ -203,5 +341,8 @@ struct Smoke {
             try await until { !model.busy }
             precondition(model.message == "Cancelled." && model.installedApp == nil && launches.count == 1)
         }
+        model.logout()
+        try await until { !model.busy }
+        precondition(model.problem.contains("incomplete") && model.providerChanged && !model.canStart && !model.managed)
     }
 }

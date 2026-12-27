@@ -413,6 +413,31 @@ fn parse_storage(listing: &str, bundle: &str) -> Result<crate::sign::Storage> {
     Ok(apps.remove(0).storage)
 }
 
+/// Read-only review shared by account and local-profile installation.
+/// A matching build alone is insufficient to establish ownership.
+pub(crate) fn review_target(
+    device: &str,
+    team: &str,
+    bundle: &str,
+) -> Result<(Option<String>, Option<crate::sign::Storage>)> {
+    let build = installed_build(device, bundle)?;
+    let storage = if build.is_some() {
+        let old = installed_storage(device, bundle, false)?;
+        old.check_owner(team, bundle)?;
+        Some(old)
+    } else {
+        None
+    };
+    Ok((build, storage))
+}
+
+pub fn phone_review(device: &str, team: &str, bundle: &str) -> Result<serde_json::Value> {
+    let (build, storage) = review_target(device, team, bundle)?;
+    Ok(
+        serde_json::json!({"installed_build":build,"storage_warning":storage.is_some_and(|s|s.has_shared_storage())}),
+    )
+}
+
 pub(crate) fn installed_build(id: &str, bundle: &str) -> Result<Option<String>> {
     lookup(&Homebrew, id, bundle)
 }

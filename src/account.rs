@@ -1,5 +1,5 @@
 //! Interactive authentication is isolated from unattended token-only provisioning.
-use crate::{Mode, local_anisette::LocalAnisette, portal, usb, workflow};
+use crate::{Mode, local_anisette::LocalAnisette, portal, refresh::Attention, usb, workflow};
 use anyhow::{Context, Result, anyhow, ensure};
 use isideload::{
     anisette::remote_v3::{ANISETTE_STATE_KEY, RemoteV3AnisetteProvider},
@@ -209,34 +209,68 @@ impl Saved {
     }
 }
 fn load() -> Result<Option<Saved>> {
-    let raw = storage()
-        .retrieve(SESSION)
-        .map_err(|_| anyhow!(KEYCHAIN_ERROR))?;
+    let raw = storage().retrieve(SESSION).map_err(|_| Attention::Unlock)?;
     raw.map(|s| {
         serde_json::from_str(&Zeroizing::new(s))
             .map_err(|_| anyhow!("Unreadable account session. Sign out and sign in again."))
     })
     .transpose()
 }
+fn check_provider(store: &dyn SideloadingStorage, mac_profile: bool) -> Result<()> {
+    let state = store
+        .retrieve_data(ANISETTE_STATE_KEY)
+        .map_err(|_| Attention::Unlock)?
+        .ok_or(Attention::Provider)?;
+    let matches =
+        isideload::anisette::remote_v3::saved_profile_matches(&Zeroizing::new(state), mac_profile)
+            .map_err(|_| Attention::Provider)?;
+    ensure!(matches, Attention::Provider);
+    Ok(())
+}
+
+fn verify_setup(saved: &Saved) -> Result<()> {
+    let source = saved.authentication_source()?;
+    check_provider(
+        &source.storage()?,
+        source.remote.is_none() || source.current_mac_profile(),
+    )
+}
+
 fn required() -> Result<Saved> {
-    let saved = load()?.context("Sign in to your Apple Account first")?;
+    let saved = load()?.ok_or(Attention::SignIn)?;
     ensure!(
         saved.provider_version == AUTH_PROVIDER_VERSION && !saved.expired(),
-        "Sign in again using your selected authentication provider."
+        Attention::SignIn
     );
+    verify_setup(&saved)?;
     Ok(saved)
 }
 pub fn status(quiet: bool) -> Result<Value> {
     use security_framework::os::macos::keychain::SecKeychain;
-    // The guard is process-wide. Only use it in the standalone status helper.
     let _guard = quiet
         .then(SecKeychain::disable_user_interaction)
         .transpose()?;
-    match load() {
-        Ok(Some(saved)) => Ok(saved.display()),
-        Ok(None) => Ok(json!({"event":"signed_out"})),
-        Err(error) if quiet && error.to_string() == KEYCHAIN_ERROR => Ok(json!({"event":"locked"})),
-        Err(error) => Err(error),
+    let result = load().and_then(|saved| {
+        let Some(saved) = saved else {
+            return Ok(json!({"event":"signed_out"}));
+        };
+        let mut event = saved.display();
+        if let Err(error) = verify_setup(&saved) {
+            if !matches!(error.downcast_ref::<Attention>(), Some(Attention::Provider)) {
+                return Err(error);
+            }
+            event["provider_changed"] = true.into();
+            event["expired"] = true.into();
+        }
+        Ok(event)
+    });
+    match result {
+        Err(error)
+            if quiet && matches!(error.downcast_ref::<Attention>(), Some(Attention::Unlock)) =>
+        {
+            Ok(json!({"event":"locked"}))
+        }
+        other => other,
     }
 }
 fn ensure_signed_out() -> Result<()> {
@@ -259,30 +293,39 @@ fn ensure_signed_out() -> Result<()> {
     }
 }
 
+// Keep the session (and thus the selected store) until all provider
+// deletions succeed. Repeating a deletion for an absent entry is safe.
+fn cleanup(
+    selected: Result<Option<Saved>>,
+    mut delete: impl FnMut(KeyringStorage, &str) -> Result<()>,
+) -> Result<()> {
+    let Some(saved) = selected.context(
+        "Could not read the account. Unlock Keychain and retry sign-out. No entries removed.",
+    )?
+    else {
+        return Ok(());
+    };
+    let source = saved.authentication_source()?;
+    delete(storage(), ANISETTE_STATE_KEY)?;
+    if source.remote.is_none() {
+        for version in [1, 2] {
+            delete(
+                KeyringStorage::new(format!("{SERVICE}.local-anisette-v{version}")),
+                ANISETTE_STATE_KEY,
+            )?;
+        }
+    }
+    delete(source.storage()?, ANISETTE_STATE_KEY)?;
+    delete(storage(), SESSION)
+}
+
 pub fn logout() -> Result<()> {
     let _guard = crate::refresh::lock()?;
-    let selected = load()
-        .ok()
-        .flatten()
-        .and_then(|saved| saved.authentication_source().ok());
-    for key in [SESSION, ANISETTE_STATE_KEY] {
-        storage().delete(key).map_err(|_| anyhow!(KEYCHAIN_ERROR))?;
-    }
-    if let Some(source) = selected.filter(|source| source.remote.is_some()) {
-        source
-            .storage()?
-            .delete(ANISETTE_STATE_KEY)
-            .map_err(|_| anyhow!(KEYCHAIN_ERROR))?;
-    }
-    local_storage()
-        .delete(ANISETTE_STATE_KEY)
-        .map_err(|_| anyhow!(KEYCHAIN_ERROR))?;
-    for version in [1, 2] {
-        KeyringStorage::new(format!("{SERVICE}.local-anisette-v{version}"))
-            .delete(ANISETTE_STATE_KEY)
-            .map_err(|_| anyhow!(KEYCHAIN_ERROR))?;
-    }
-    Ok(())
+    cleanup(load(), |store, key| {
+        store.delete(key).map(|_| ()).map_err(|_| {
+            anyhow!("Sign-out incomplete. Unlock Keychain and retry Sign out to finish cleanup.")
+        })
+    })
 }
 
 fn builder(
@@ -533,6 +576,7 @@ fn group_targets(
 }
 
 pub struct RegistrationPolicy {
+    pub inspected: Vec<String>,
     pub customization: crate::customize::Customization,
     pub provision_groups: bool,
     pub separate: bool,
@@ -580,6 +624,11 @@ pub fn request(
         "The exact main profile cannot cover retained extensions. Remove them, choose separate profiles or supply a compatible wildcard profile."
     );
     let (libraries, library_hashes) = workflow::snapshot_libraries(tmp.path(), libraries)?;
+    let inspected = workflow::inspected(&hash, &library_hashes)?;
+    ensure!(
+        policy.inspected.is_empty() || inspected == policy.inspected,
+        "The IPA or selected libraries changed. Reopen the IPA and select libraries again."
+    );
     let library_actions = crate::package::validate(tmp.path(), &inv, false, &libraries)?;
     let source_ids = ids(&inv, separate)?;
     ensure!(
@@ -622,11 +671,11 @@ pub fn request(
             "This host does not request its primary App Group. Turn off App Group setup to continue without creating a group."
         );
     }
-    let installed_build = if policy.for_install {
+    let (installed_build, storage) = if policy.for_install {
         ensure!(!mac, "Choose an iPhone for updates");
-        usb::installed_build(device, &ids[0])?
+        usb::review_target(device, team, &ids[0])?
     } else {
-        None
+        (None, None)
     };
     ensure!(
         !policy.match_installed || installed_build.is_some(),
@@ -639,14 +688,6 @@ pub fn request(
         && installed_build.is_none()
         && alternate != ids[0]
         && usb::installed_build(device, &alternate)?.is_some();
-    let storage = if installed_build.is_some() {
-        Some(usb::installed_storage(device, &ids[0], false)?)
-    } else {
-        None
-    };
-    if let Some(old) = &storage {
-        old.check_owner(team, &ids[0])?;
-    }
     let input_digest = workflow::input_digest(
         &hash,
         &library_hashes,
@@ -678,6 +719,9 @@ pub fn request(
             &input_digest,
         ))?;
         let mut plan = serde_json::to_value(&preview)?;
+        plan["selected_build"] = json!(inv.app.info.build);
+        plan["inspected"] = json!(inspected);
+        plan["retained"] = json!(inv.extensions.iter().map(|b| &b.path).collect::<Vec<_>>());
         plan["customization"] = json!(policy.customization);
         plan["library_actions"] = json!(library_actions);
         plan["other_copy"] = other_copy.into();
@@ -914,6 +958,81 @@ mod tests {
         );
         assert!(s.supports("other").is_err());
     }
+    #[test]
+    fn provider_profile_change_is_redacted_and_does_not_reset_state() -> Result<()> {
+        let store = InMemoryStorage::new();
+        let mut state = plist::Dictionary::new();
+        state.insert("profile_id".into(), "previous-software-profile".into());
+        state.insert(
+            "keychain_identifier".into(),
+            plist::Value::Data(vec![0; 16]),
+        );
+        state.insert("adi_pb".into(), plist::Value::Data(vec![1]));
+        let mut bytes = vec![];
+        plist::to_writer_xml(&mut bytes, &state)?;
+        store.store_data(ANISETTE_STATE_KEY, &bytes).unwrap();
+        check_provider(&store, false)?;
+        let error = check_provider(&store, true).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<Attention>(),
+            Some(&Attention::Provider)
+        );
+        assert_eq!(
+            store.retrieve_data(ANISETTE_STATE_KEY).unwrap(),
+            Some(bytes)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_preserves_session_until_last_and_retries_only_selected_provider() -> Result<()> {
+        assert!(
+            cleanup(Err(Attention::Unlock.into()), |_, _| panic!(
+                "deleted after a read failure"
+            ))
+            .is_err()
+        );
+        cleanup(Ok(None), |_, _| panic!("deleted without a session"))?;
+        for remote in [None, Some("https://fixture.example.invalid")] {
+            let saved = || {
+                serde_json::from_value::<Saved>(json!({
+                    "email":"fixture@example.invalid","teams":[],"adsid":"fixture",
+                    "token":"fixture","duration":1,"expiry":2,"remote_provider":remote
+                }))
+                .unwrap()
+            };
+            let mut keys = std::collections::BTreeSet::new();
+            cleanup(Ok(Some(saved())), |store, key| {
+                keys.insert((store.service_name, key.to_string()));
+                Ok(())
+            })?;
+            let session = (SERVICE.to_string(), SESSION.to_string());
+            assert_eq!(keys.len(), if remote.is_some() { 3 } else { 5 });
+            if remote.is_some() {
+                assert!(!keys.iter().any(|(s, _)| s.contains(".local-anisette")));
+            }
+            for failed in &keys {
+                let mut present = keys.clone();
+                assert!(
+                    cleanup(Ok(Some(saved())), |store, key| {
+                        let entry = (store.service_name, key.to_string());
+                        ensure!(entry != *failed, "simulated failure");
+                        present.remove(&entry);
+                        Ok(())
+                    })
+                    .is_err()
+                );
+                assert!(present.contains(&session));
+                cleanup(Ok(Some(saved())), |store, key| {
+                    present.remove(&(store.service_name, key.to_string()));
+                    Ok(())
+                })?;
+                assert!(present.is_empty());
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn earlier_provider_session_requires_reauthentication() {
         let saved: Saved = serde_json::from_value(json!({

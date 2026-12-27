@@ -119,7 +119,7 @@ struct InstalledAppsButton: View {
                             }.padding(.vertical, 4)
                         }
                     } else if !problem.isEmpty {
-                        Text(problem).foregroundStyle(.orange)
+                        Text(problem).foregroundStyle(.primary)
                     } else {
                         ProgressView("Reading the paired iPhone…")
                     }
@@ -174,17 +174,20 @@ struct ScheduledStatus: View {
             }.disabled(updating)
             if status?.needs_repair == true {
                 Text("The background helper moved or stopped. Repair to use this copy of IPAly.")
-                    .foregroundStyle(.orange).font(.caption)
+                    .foregroundStyle(.primary).font(.caption)
             }
             if let last = status?.last {
                 Text("Last check \(Date(timeIntervalSince1970: last.checked_at).formatted()) · \(last.outcome)")
-                    .foregroundStyle(last.failed == 0 ? Color.secondary : .orange).font(.caption)
+                    .foregroundStyle(last.failed == 0 ? Color.secondary : .primary).font(.caption)
                 if last.failed > 0 {
                     Text("Review the device connection, profile expiry and sign-in before retrying.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
-            if !problem.isEmpty { Text(problem).foregroundStyle(.orange).font(.caption) }
+            if !problem.isEmpty { Text(problem).foregroundStyle(.primary).font(.caption) }
         }.task { await load("status") }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            Task { await load("status") }
+        }
     }
 }

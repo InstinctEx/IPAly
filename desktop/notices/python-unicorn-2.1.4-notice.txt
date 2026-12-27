@@ -1,0 +1,10 @@
+Unicorn Engine 2.1.4
+
+Source and platform notices
+https://github.com/unicorn-engine/unicorn/tree/2.1.4
+https://github.com/unicorn-engine/unicorn/tree/2.1.4/bindings/python
+https://github.com/unicorn-engine/unicorn/tree/2.1.4/qemu
+
+The top-level COPYING is byte-identical to mac-adi-LICENSE.txt in this directory.
+See also unicorn-COPYING.LGPL2, unicorn-COPYING_GLIB and unicorn-qemu-LICENSE.
+The wheel metadata alone does not describe the bundled native engine.

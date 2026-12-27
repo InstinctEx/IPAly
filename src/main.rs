@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand, ValueEnum};
-use ipaly::{Bundle, Mode, inspect, plan};
+use ipaly::{Bundle, Mode, inspect, plan_selection};
 use ipaly::{account, provision, refresh, sign, usb, workflow};
 use std::{fs::File, io::BufReader, path::PathBuf, process::ExitCode, time::Instant};
 #[derive(Parser)]
@@ -26,12 +26,23 @@ enum Command {
         #[arg(long = "library", required = true)]
         libraries: Vec<PathBuf>,
     },
+    /// Capture selected library names and bytes for a later review.
+    LibraryDigests {
+        #[arg(required = true)]
+        libraries: Vec<PathBuf>,
+    },
     /// Enumerate connected USB devices without pairing.
     Devices,
     /// Check USB attachments without a trust handshake.
     DeviceIds,
     InstalledApps {
         id: String,
+    },
+    /// Review the exact development app and verify its owner without signing.
+    PhoneReview {
+        device: String,
+        team: String,
+        bundle: String,
     },
     /// Request pairing. Approve Trust on the selected phone.
     Pair {
@@ -86,16 +97,24 @@ enum Command {
     MacReview {
         name: String,
     },
-    RefreshList,
+    RefreshList {
+        /// Include reviewed revisions and the count of unreadable entries.
+        #[arg(long)]
+        report: bool,
+    },
     /// Upgrade an existing app from protected inputs.
     Refresh {
         key: String,
+        #[arg(long)]
+        revision: String,
         #[arg(long = "profile")]
         profiles: Vec<PathBuf>,
     },
     /// Delete local refresh data without touching the phone.
     Forget {
         key: String,
+        #[arg(long)]
+        revision: String,
     },
     /// Manage hourly refresh checks.
     Schedule {
@@ -110,6 +129,10 @@ enum Command {
     /// Preview candidate IDs without contacting Apple.
     Plan {
         ipa: PathBuf,
+        #[arg(long)]
+        snapshot: bool,
+        #[arg(long = "remove-extension")]
+        removed: Vec<String>,
         #[arg(long, value_enum, default_value = "main-only")]
         mode: Policy,
     },
@@ -170,6 +193,9 @@ enum Account {
 }
 #[derive(clap::Args)]
 struct Registration {
+    /// Fingerprints from plan --snapshot followed by library-digests.
+    #[arg(long)]
+    inspected: Vec<String>,
     #[command(flatten)]
     customization: ipaly::customize::Customization,
     #[arg(long, requires = "adapt")]
@@ -205,6 +231,7 @@ impl Registration {
             &self.team,
             self.device.as_deref(),
             account::RegistrationPolicy {
+                inspected: self.inspected,
                 customization: self.customization,
                 provision_groups: self.provision_groups,
                 separate: matches!(self.mode, Policy::SeparateProfiles),
@@ -299,7 +326,10 @@ fn show(kind: &str, b: &Bundle) {
 }
 fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let (path, mode) = match cli.command {
+    let (path, mode, snapshot, removed) = match cli.command {
+        Command::LibraryDigests { libraries } => {
+            return emit(workflow::library_digests(&libraries)?);
+        }
         Command::CheckLibraries { ipa, libraries } => {
             return emit(workflow::check_libraries(&ipa, &libraries)?);
         }
@@ -351,6 +381,11 @@ fn run() -> anyhow::Result<()> {
                 }
             };
         }
+        Command::PhoneReview {
+            device,
+            team,
+            bundle,
+        } => return emit(usb::phone_review(&device, &team, &bundle)?),
         Command::InstalledApps { id } => return emit(ipaly::usb::installed_apps(&id)?),
         Command::DeviceIds => return emit(usb::connected_ids()?),
         Command::Devices => return emit(usb::devices()?),
@@ -416,31 +451,62 @@ fn run() -> anyhow::Result<()> {
         }
         Command::MacApps => return emit(ipaly::mac_target::wrappers()?),
         Command::MacReview { name } => return emit(ipaly::mac_target::review(&name)?),
-        Command::RefreshList => return emit(refresh::list()?),
-        Command::Refresh { key, profiles } => return emit(refresh::refresh(&key, profiles)?),
-        Command::Forget { key } => return refresh::forget(&key),
+        Command::RefreshList { report } => {
+            let listing = refresh::list()?;
+            if report {
+                return emit(listing);
+            }
+            if listing.unreadable > 0 {
+                eprintln!("{} unreadable saved app(s) skipped", listing.unreadable);
+            }
+            return emit(listing.items);
+        }
+        Command::Refresh {
+            key,
+            revision,
+            profiles,
+        } => return emit(refresh::refresh(&key, &revision, profiles)?),
+        Command::Forget { key, revision } => return refresh::forget(&key, &revision),
         Command::Schedule { action } => {
             return emit(refresh::schedule(&action)?);
         }
         Command::CheckDue => return refresh::check_due(),
-        Command::Inspect { ipa } => (ipa, None),
-        Command::Plan { ipa, mode } => (
+        Command::Inspect { ipa } => (ipa, None, false, vec![]),
+        Command::Plan {
+            ipa,
+            mode,
+            snapshot,
+            removed,
+        } => (
             ipa,
             Some(match mode {
                 Policy::MainOnly => Mode::MainOnly,
                 Policy::SeparateProfiles => Mode::SeparateProfiles,
             }),
+            snapshot,
+            removed,
         ),
     };
     let start = Instant::now();
-    let inv = inspect(BufReader::new(File::open(path)?))?;
+    let (inv, ipa_digest) = if snapshot {
+        let (inv, digest) = workflow::inspect_snapshot(&path)?;
+        (inv, Some(digest))
+    } else {
+        (inspect(BufReader::new(File::open(path)?))?, None)
+    };
     let elapsed = start.elapsed();
-    let preview = mode.map(|m| plan(&inv, m));
+    anyhow::ensure!(
+        removed
+            .iter()
+            .all(|p| inv.extensions.iter().any(|e| &e.path == p)),
+        "Unknown extension selection"
+    );
+    let preview = mode.map(|m| plan_selection(&inv, m, &removed));
     if cli.json {
         println!(
             "{}",
             serde_json::to_string_pretty(
-                &serde_json::json!({"inventory":inv,"plan":preview,"inspection_ms":elapsed.as_secs_f64()*1000.})
+                &serde_json::json!({"ipa_digest":ipa_digest,"inventory":inv,"plan":preview,"inspection_ms":elapsed.as_secs_f64()*1000.})
             )?
         );
         return Ok(());

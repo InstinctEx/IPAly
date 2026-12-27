@@ -43,6 +43,10 @@ pub struct Inputs {
 
 #[derive(Serialize)]
 pub struct Review {
+    pub selected_build: Option<String>,
+    pub permissions: Vec<sign::PermissionReview>,
+    pub inspected: Vec<String>,
+    pub retained: Vec<String>,
     pub team: String,
     pub bundle_id: String,
     pub expires: i64,
@@ -119,6 +123,35 @@ pub(crate) fn snapshot_libraries(
     }
     Ok((files, libs))
 }
+pub fn inspect_snapshot(ipa: &Path) -> Result<(crate::Inventory, String)> {
+    let dir = tempfile::tempdir()?;
+    fs::set_permissions(
+        dir.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )?;
+    let copy = dir.path().join("input.ipa");
+    let hash = snapshot(ipa, &copy, 4 << 30)?;
+    Ok((crate::inspect(io::BufReader::new(File::open(copy)?))?, hash))
+}
+
+pub fn library_digests(sources: &[PathBuf]) -> Result<Vec<String>> {
+    let dir = tempfile::tempdir()?;
+    fs::set_permissions(
+        dir.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )?;
+    let (_, libs) = snapshot_libraries(dir.path(), sources)?;
+    libs.iter().map(hash_json).collect()
+}
+
+pub(crate) fn inspected(hash: &str, libs: &LibraryHashes) -> Result<Vec<String>> {
+    let mut result = vec![hash.to_owned()];
+    for item in libs {
+        result.push(hash_json(item)?);
+    }
+    Ok(result)
+}
+
 // Shared by account preparation and signing, independent of the selected
 // certificate, device, profiles and refresh consent.
 pub(crate) fn input_digest(
@@ -180,6 +213,7 @@ pub(crate) fn stage_with_renewal(
         opt.personal_team.as_deref(),
     )?;
     let input_digest = opt.customization.bind(input_digest)?;
+    let inspected = inspected(&hash, &libs)?;
     let source_digest = hash_json(&(opt, hash, libs))?;
     let mut inv = package::unpack(&inputs.ipa, tmp.path(), opt.remove_extensions)?;
     ensure!(
@@ -262,6 +296,10 @@ pub(crate) fn stage_with_renewal(
         _tmp: tmp,
         source_digest,
         review: Review {
+            selected_build: inv.app.info.build,
+            permissions: summary.permissions,
+            retained: inv.extensions.into_iter().map(|b| b.path).collect(),
+            inspected,
             team: summary.team,
             bundle_id,
             expires: summary.expires,

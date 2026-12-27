@@ -6,7 +6,7 @@ Connect the iPhone with a data cable and unlock it. Initial discovery uses USB o
 
 A signed private IPA goes through a bundle lookup before transfer. IPAly checks for an exact match among user apps, requires a development signature and shows the installed build for approval. The phone must still report the reviewed ID and build before an in-place upgrade. A changed target stops the operation. A failed operation never triggers removal or an automatic retry. On timeout, check the device before taking further action. Transfer and installation share one command. Completion means the installer reported success, not that launch or data preservation was verified.
 
-Saved refreshes can opt in to an existing Wi-Fi pairing. USB takes priority. Refresh requires the original bundle ID and build number and never falls back to fresh installation. Wireless behavior still needs hardware testing.
+Saved refreshes can opt in to an existing Wi-Fi pairing. USB takes priority. Refresh requires the original bundle ID and build number and never falls back to fresh installation. Pairing validation and a read-only check of the installed build and signing metadata passed over Wi-Fi with USB disconnected. A wireless transfer and expiry change still need testing.
 
 ## Devices and transfer progress
 

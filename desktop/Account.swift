@@ -11,7 +11,7 @@ struct AccountEvent: Decodable {
     let email: String?
     let provider: String?
     let teams: [Team]?
-    let sms, unknown, retry, expired: Bool?
+    let sms, unknown, retry, expired, provider_changed: Bool?
     let numbers: [TrustedNumber]?
 }
 struct AppGroupReview: Decodable {
@@ -28,6 +28,10 @@ struct CertificateList: Decodable {
         let name, machine_name, serial, status, digest: String?
         let expires: TimeInterval?
         let has_local_key: Bool?
+        let saved_apps: Int?
+        var keyStatus: String {
+            has_local_key.map { $0 ? "Signing identity on this Mac" : "No matching valid identity" } ?? "Local identity unknown"
+        }
     }
     let team: String
     let certificates: [Entry]
@@ -46,7 +50,8 @@ struct AccountPlan: Decodable {
     let ids, new_ids, source_ids: [String]
     let personal: Bool
     let register_device, create_certificate: Bool
-    let installed_build: String?
+    let installed_build, selected_build: String?
+    let inspected, retained: [String]
     let other_copy, storage_warning: Bool
     let library_actions: [String]
     let digest: String
@@ -72,6 +77,7 @@ struct ProvisionRequest: Identifiable {
     let arguments: [String]
     let teamID: String
     let action: SigningAction
+    let refreshChoice: String
 }
 
 // One helper owns the protocol from credential submission through the optional

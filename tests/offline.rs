@@ -235,3 +235,50 @@ fn camera_extension_is_planned_only_in_a_direct_extension_folder() {
     assert!(inv.extensions.is_empty());
     assert_eq!(inv.unknown.len(), 2);
 }
+
+#[test]
+fn same_path_replacements_stop_before_account_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let ipa = dir.path().join("app.ipa");
+    let lib = dir.path().join("Example.dylib");
+    let original = sample();
+    fs::write(&ipa, &original).unwrap();
+    fs::write(&lib, b"one").unwrap();
+    let (_, inspected) = ipaly::workflow::inspect_snapshot(&ipa).unwrap();
+    let libraries = ipaly::workflow::library_digests(std::slice::from_ref(&lib)).unwrap();
+    let rejected = || {
+        for action in ["resolve", "prepare"] {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_ipaly"));
+            command
+                .env("HOME", dir.path())
+                .args(["account", action])
+                .arg(&ipa)
+                .args([
+                    "--team",
+                    "TEST",
+                    "--device",
+                    "fixture",
+                    "--adapt",
+                    "--library",
+                ])
+                .arg(&lib)
+                .args(["--inspected", &inspected, "--inspected", &libraries[0]]);
+            if action == "prepare" {
+                command.args(["--confirm", "old"]);
+            }
+            let output = command.output().unwrap();
+            assert!(!output.status.success());
+            let text = String::from_utf8_lossy(&output.stderr);
+            assert!(text.contains("selected libraries changed"), "{text}");
+        }
+    };
+    fs::write(&lib, b"two").unwrap();
+    rejected();
+    fs::write(&lib, b"one").unwrap();
+    fs::write(
+        &ipa,
+        archive(&[(MAIN, metadata("Example", Some("org.example.app"), false))]),
+    )
+    .unwrap();
+    rejected();
+}
