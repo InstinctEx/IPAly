@@ -193,3 +193,45 @@ fn duplicate_identifiers_make_separate_estimate_incomplete() {
     );
     assert_eq!(plan(&inv, Mode::MainOnly).new_registrations_max, Some(1));
 }
+
+#[test]
+fn camera_extension_is_planned_only_in_a_direct_extension_folder() {
+    let camera = "Payload/A.app/Extensions/LockScreenCamera.appex";
+    let data = archive(&[
+        (MAIN, metadata("Example", Some("org.example.app"), false)),
+        (
+            &format!("{camera}/Info.plist"),
+            metadata("Camera", Some("org.example.app.camera"), true),
+        ),
+        (
+            "Payload/A.app/PlugIns/Share.appex/Info.plist",
+            metadata("Share", Some("org.example.app.share"), false),
+        ),
+    ]);
+    let inv = inspect(Cursor::new(data)).unwrap();
+    assert!(inv.unknown.is_empty());
+    assert_eq!(inv.extensions.len(), 2);
+    let main = plan(&inv, Mode::MainOnly);
+    assert_eq!(main.ids_requested, ["org.example.app"]);
+    assert!(main.profile_warning_paths.values().any(|p| p == camera));
+    let separate = plan(&inv, Mode::SeparateProfiles);
+    assert_eq!(separate.new_registrations_max, Some(3));
+    assert!(
+        separate
+            .ids_requested
+            .iter()
+            .any(|id| id == "org.example.app.camera")
+    );
+
+    let data = archive(&[
+        (MAIN, metadata("Example", Some("org.example.app"), false)),
+        (
+            "Payload/A.app/Resources/Extensions/Nested.appex/Info.plist",
+            vec![],
+        ),
+        ("Payload/A.app/Extensions/Unknown.bundle/code", vec![]),
+    ]);
+    let inv = inspect(Cursor::new(data)).unwrap();
+    assert!(inv.extensions.is_empty());
+    assert_eq!(inv.unknown.len(), 2);
+}

@@ -48,32 +48,46 @@ elif args == ["account", "status", "--quiet"] and mode == "model":
     emit({"event": "locked"})
 elif args == ["account", "status"] and mode == "model":
     emit(ready)
+elif args == ["pair", "fixture"] and mode == "model":
+    pass
+elif args == ["device-ids"] and mode == "model":
+    emit(["fixture"])
+elif args == ["devices"] and mode == "model" and pathlib.Path(sys.argv[0]).with_suffix(".connected").exists():
+    emit([{"id":"fixture", "name":"Test phone", "version":"test"}])
 elif args in (["devices"], ["identities"]) and mode == "model":
     emit([])
 elif args == ["schedule", "status"] and mode == "model":
     emit({"enabled": False})
 elif args[:2] in (["account", "resolve"], ["account", "prepare"]):
     assert args[args.index("--library") + 1].endswith("Example.dylib")
-    credentials = {"identity": "synthetic-identity", "profiles": ["/fixture/profile.mobileprovision"], "input_digest": "original"}
+    assert "--adapt" in args
+    assert ("--for-install" in args) == ("--mac" not in args)
+    updating = args[2].endswith("/update.ipa")
+    personal = "--mac" in args or "--remove-extension" not in args
+    assert args[args.index("--mode")+1] == "main-only"
+    identifier = "org.example.app.TEST" if "--match-installed" in args else "org.example.app"
+    credentials = {"personal":personal,"bundle_id":identifier,"identity": "synthetic-identity", "profiles": ["/fixture/profile.mobileprovision"], "input_digest": "original"}
     if args[1] == "resolve":
-        ids = ["org.example.app"]
-        reuse = "--mac" in args
-        emit({"ids": ids, "new_ids": [] if reuse else ids, "register_device": False,
+        ids = [identifier]
+        reuse = "--mac" in args or updating
+        emit({"library_actions":["Add linked library · Example.dylib"],"other_copy":False,"storage_warning":False,"installed_build":"42" if updating else None, "source_ids":["org.example.app"],"personal":personal,"ids": ids, "new_ids": [] if reuse else ids, "register_device": False,
               "create_certificate": False, "digest": "approved", "credentials": credentials if reuse else None})
     else:
         assert args[-2:] == ["--confirm", "approved"]
-        assert "--mac" not in args
         emit(credentials)
 elif args[0] == "preflight":
     assert args[args.index("--library") + 1].endswith("Example.dylib")
-    emit({"team": "TEST", "digest": "review", "input_digest": "changed" if args[1].endswith("/changed.ipa") else "original", "bundle_id": "org.example.app", "expires": 4000000000, "removed": [], "new_registrations": 0})
+    assert ("--personal-team" in args) == ("--mac" in args or "--remove-extension" not in args)
+    emit({"team": "TEST", "digest": "review", "input_digest": "changed" if args[1].endswith("/changed.ipa") else "original", "bundle_id": "org.example.app.TEST" if "--match-installed" in args else "org.example.app", "expires": 4000000000, "removed": [], "new_registrations": 0})
 elif args[0] == "install" and mode == "model" and "--mac" in args:
     assert args[-2:] == ["--confirm", "review"]
     assert not set(args).intersection({"--device", "--remember", "--auto-renew", "--wifi-refresh"})
     emit({"expires": 4000000000, "installed_app": "/Applications/iOS/Example.app"})
 elif args[0] == "install" and mode == "model":
     assert args[args.index("--device") + 1] == "fixture"
-    if "--remember" in args:
+    if args[1].endswith("/update.ipa"):
+        assert args[-1] == "--update-from=42"
+    elif "--remember" in args:
         assert args[-3:] == ["--confirm", "review", "--remember"]
         assert "--auto-renew" in args and "--wifi-refresh" in args
     else:

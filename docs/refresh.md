@@ -2,6 +2,10 @@
 
 **Save inputs for refresh** is off by default. After a successful install it saves an IPA snapshot, selected libraries, profiles, device identifier, team, certificate fingerprint, extension policy, expiry and digests under `~/Library/Application Support/IPA Inspect/Recipes`. This directory is restricted to the current user. Files are not separately encrypted. Protect local backups. No password, session token, pairing record or private key is copied.
 
+Saved refreshes retain the same bundle ID policy, including earlier team-suffixed recipes. Before upgrading, IPAly reads the matching installed app’s signing metadata and compares its private and shared storage access with the proposed signature. Missing metadata, a changed identity or unsupported groups stop the refresh. IPAly recomputes shared Keychain names from the saved input and rechecks the profiles for extensions requesting the host’s shared storage. An extension-only group that the host never used cannot be verified against installed host metadata. A manual decision to accept possible login loss is never stored in a recipe.
+
+After changing libraries, extension selection, team or device, reopen Settings and confirm **Renew profiles with Apple** is still selected before starting. The current build clears this choice when it invalidates prepared profiles.
+
 Saved apps can be updated manually with replacement profiles. Reusing the previous profile cannot extend the signing period. The app checks content digests, team, device, build number and profile coverage. It does not reinstall a removed app. A failed transfer can leave a recipe paused until manual review. An install without saving pauses an existing recipe for the same device and ID. **Forget** deletes the retained files and leaves the phone alone.
 
 The optional LaunchAgent runs the bundled helper at login and hourly. The app must remain in the same location. When expiry is within 48 hours the checker looks for a reachable saved device. Recipes with **Renew profiles with Apple** authorized at installation request profiles through the saved developer session. Renewal checks the saved source and library digests, membership in the same team, the existing exact App IDs and registered device, and the same valid signing identity. It makes no new registration or certificate request. Apple may return the same profile or reject an expired session. Automatic and direct renewal stop before signing or installing unless the earliest profile expiry advances. Sign in again or provide newer profiles when prompted.
@@ -11,6 +15,19 @@ For recipes without Apple renewal consent, hourly checks look for a newer matchi
 Account preparation caches successfully downloaded profiles under `~/Library/Application Support/IPA Inspect/Profiles` in private, per-preparation folders. Profiles contain account and device metadata. The cache is separate from recipes. Sign-out removes the developer token and the selected provider’s Anisette state and legacy local state from Keychain; cached profiles, recipes and development certificates remain. Sign in again to resume direct renewal. You can delete unused profile folders manually after quitting the app. A successful saved installation includes its own copies of profiles in the recipe directory.
 
 The local helper also caches the non-account-specific Apple CoreADI library under `~/Library/Application Support/IPA Inspect/Mac Authentication Runtime`. It can be removed after quitting to reclaim storage; the next local sign-in downloads it again. **This Mac** installs locally or exports a signed IPA. Refresh recipes are available for the iPhone installation workflow.
+
+## Check a refresh
+
+Open **Saved apps** and compare the expiry before and after **Refresh…**. Check **Apple Account renewal** is shown if you expect IPAly to request new profiles. For a local profile, supply a newer matching file to extend its validity. If the recipe says **Paused**, check the saved version first.
+
+| Observation | What to check |
+| --- | --- |
+| The list is empty | Enable **Save inputs for refresh** before the next in-place update. |
+| The date did not advance | Apple may have returned the same profile. Direct renewal stops before transfer in that case. |
+| The scheduler appears idle | Confirm the button reads **Disable**, the Mac is awake and the phone is reachable within 48 hours of expiry. |
+| The app opens but Share asks for a login | Check the selected extension and [App Group coverage](sign.md#iphone-sharing-test). |
+
+A manual Instagram refresh left the account signed in. To verify the scheduler independently, record the displayed expiry, leave hourly checks enabled and wait for a later expiry without clicking **Refresh…**. Reopen the app and check its extensions. A successful scheduled renewal over USB or Wi-Fi has yet to be confirmed.
 
 ## Removal
 

@@ -201,7 +201,11 @@ fn verify(app: &Path, team: &str, device: &str, bundle_id: &str) -> Result<PathB
             &id,
             std::slice::from_ref(&profile),
             Some(device),
-            false,
+            sign::Signing {
+                separate: false,
+                personal_team: None,
+                previous: None,
+            },
         )
         .is_ok_and(|s| s.team == team)
     });

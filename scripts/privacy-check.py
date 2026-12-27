@@ -35,20 +35,37 @@ PATTERNS = {
     "credential-like token": r"\b(?:ghp_|github_pat_|sk-(?:proj-)?|AKIA)[A-Za-z0-9_-]{16,}",
     "JWT-like token": r"\beyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{15,}\b",
 }
-PRIVATE_SUFFIX = {".ipa", ".p12", ".pfx", ".p8", ".key", ".pem", ".mobileprovision", ".provisionprofile", ".cer", ".der", ".apk", ".dylib", ".so", ".zip", ".dmg", ".log", ".crt", ".sqlite", ".db", ".har", ".ips", ".xcarchive", ".kdbx", ".tar", ".gz", ".7z", ".rar", ".ovpn", ".keychain-db"}
+PRIVATE_SUFFIX = {".p7b", ".p7c", ".csr", ".jks", ".keystore", ".ipa", ".p12", ".pfx", ".p8", ".key", ".pem", ".mobileprovision", ".provisionprofile", ".cer", ".der", ".apk", ".dylib", ".so", ".zip", ".dmg", ".log", ".crt", ".sqlite", ".db", ".har", ".ips", ".xcarchive", ".kdbx", ".tar", ".gz", ".7z", ".rar", ".ovpn", ".keychain-db"}
 
 # Only byte-identical reviewed demo images are accepted. Retake screenshots
 # with synthetic data, inspect them and remove metadata before changing a pin.
 REVIEWED_IMAGES = {
-    "docs/images/iphone.png": "c8370737ee1f0aea4251d015d25095c2d9a937d97bd9457404343d66a71ea11d",
-    "docs/images/mac.png": "ffcefb0f756dcc44c3c8153a48b5cb17408637801f64b9df6e013fb618e15412",
-    "docs/images/icon.png": "c64a52902925b17ae5f0d039724ba97e65a9d812905d57fcee7b3cf9fe19fec4",
+    "docs/images/refresh.png": {
+        "b5ada5b64a38ad674d2460a2825b6ed4e3e52c7ef7d1a71a2f5d51fd3da85e6e",
+    },
+    "docs/images/iphone.png": {
+        "245bb83c5a6be7ceb8311fc14fb5a3a16cecebac4146078aaeaad0e5a8fb87d4",
+        "8b389cad6958d6bf2b7f762e4443468fcb481300d9a92f067f2fa35ccc747d94",
+        "c8370737ee1f0aea4251d015d25095c2d9a937d97bd9457404343d66a71ea11d",
+    },
+    "docs/images/mac.png": {
+        "bdc53b7fb165d78b00a357c883e3ea1f445beb14cb942a11d297eb6425a444df",
+        "f714fc15cfab149902944efc5d817e04dea658d9ff761bb31961dbf7631c93ff",
+        "ffcefb0f756dcc44c3c8153a48b5cb17408637801f64b9df6e013fb618e15412",
+    },
+    "docs/images/icon.png": {
+        "c64a52902925b17ae5f0d039724ba97e65a9d812905d57fcee7b3cf9fe19fec4",
+    },
 }
 
 def scan(path, data):
     if path in REVIEWED_IMAGES:
-        return set() if hashlib.sha256(data).hexdigest() == REVIEWED_IMAGES[path] else {"image needs privacy review"}
-    if pathlib.Path(path).suffix.lower() in PRIVATE_SUFFIX or pathlib.Path(path).name.startswith(".env"):
+        return set() if hashlib.sha256(data).hexdigest() in REVIEWED_IMAGES[path] else {"image needs privacy review"}
+    name = pathlib.Path(path).name.lower()
+    if (pathlib.Path(path).suffix.lower() in PRIVATE_SUFFIX
+            or name.startswith(".env") or name in {".netrc", ".npmrc", ".pypirc", "credentials", "id_rsa", "id_ed25519"}
+            or name.endswith((".p12.bak", ".pfx.bak", ".token", ".session", ".keychain", ".sqlite-wal", ".sqlite-shm"))
+            or any(part.lower() in {".private", "secrets", "xcuserdata"} for part in pathlib.Path(path).parts)):
         return {"private input or artifact filename"}
     if b"\x00" in data:
         return {"binary content needs review"}
@@ -92,16 +109,22 @@ def main():
     scope = git("rev-parse", "--verify", args.ref).decode().strip() if args.ref else "--all"
     commits = git("rev-list", scope).decode().splitlines()
     for commit in commits:
+        message = git("show", "-s", "--format=%B", commit)
+        for finding in scan("commit message", message):
+            failures.add((commit[:12], finding))
         for entry in git("ls-tree", "-r", "-z", commit).split(b"\0"):
             if not entry:
                 continue
             meta, path = entry.decode().split("\t", 1)
             mode, kind, oid = meta.split()
-            if kind != "blob" or (path, oid) in seen:
+            if kind != "blob":
+                failures.add((path, "unexpected historical object"))
+                continue
+            if (path, oid) in seen:
                 continue
             seen.add((path, oid))
-            if mode == "120000":
-                failures.add((path, "historical symlink needs review"))
+            if mode not in {"100644", "100755"}:
+                failures.add((path, "unexpected historical entry"))
             for finding in scan(path, git("cat-file", "blob", oid)):
                 failures.add((path, finding))
     for path, kind in sorted(failures):

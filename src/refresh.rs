@@ -196,7 +196,7 @@ fn renew(r: Recipe, mut profiles: Vec<PathBuf>, automatic: bool) -> Result<Recei
         "Stored profiles changed"
     );
     require_new_expiry(automatic, direct, r.paused, r.expires, s.review.expires)?;
-    let mut receipt = workflow::finish(s, workflow::Destination::Phone, true, true)?;
+    let mut receipt = workflow::finish(s, workflow::Destination::Phone(None, false), true, true)?;
     if receipt.expires <= r.expires && receipt.warning.is_none() {
         receipt.warning =
             Some("The profile expiry did not advance. Choose a newer profile to extend it.".into());

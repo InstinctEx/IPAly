@@ -8,7 +8,7 @@ struct Smoke {
         let main: Inspection = try await cli.read(["plan", path, "--json"])
         precondition(main.plan.ids_requested == ["org.example.app"])
         precondition(main.inventory.extensions.count == 2 && main.plan.warnings.count == 2)
-        let kept = main.plan.visibleWarnings(removing: ["Payload/Example.app/PlugIns/Widget.appex"])
+        let kept = main.plan.visibleWarnings(removing: ["Payload/Example.app/Extensions/Widget.appex"])
         precondition(kept.count == 1 && kept[0].contains("Share"))
         let separate: Inspection = try await cli.read(["plan", path, "--mode", "separate-profiles", "--json"])
         precondition(separate.plan.new_registrations_max == 3)
@@ -92,24 +92,55 @@ struct Smoke {
         model.scan()
         try await until { !model.busy }
         precondition(model.account != nil && !model.accountLocked)
-        model.useMac = false
+        let connected = directory.appendingPathComponent("model.connected")
+        try Data().write(to: connected)
+        await model.observeDevices()
+        precondition(model.deviceID == "fixture" && !model.useMac)
+        try FileManager.default.removeItem(at: connected)
         model.file = directory.appendingPathComponent("changed.ipa")
         model.inventory = inspection
         model.devices = [Device(id: "fixture", name: "Synthetic phone", version: "test")]
         model.deviceID = "fixture"
         model.libraries = [directory.appendingPathComponent("Example.dylib")]
+        precondition(model.sharesProfile && model.readyForRegistration && model.expectedIDs.count == 1)
+        model.begin()
+        try await until { !model.busy }
+        guard let shared = model.registration else { throw Failure(model.problem) }
+        precondition(shared.plan.personal && shared.plan.new_ids.count == 1 && model.kept.count == 2)
+        model.approve(shared)
+        try await until { !model.busy }
+        precondition(model.problem.contains("changed"))
+        model.file = directory.appendingPathComponent("update.ipa")
+        model.begin()
+        try await until { !model.busy }
+        guard let update = model.registration else { throw Failure(model.problem) }
+        precondition(update.plan.installed_build == "42" && !update.plan.changesAccount)
+        precondition(update.plan.ids == ["org.example.app"])
+        model.matchInstalled = true
+        model.begin()
+        try await until { !model.busy }
+        guard let matched = model.registration else { throw Failure(model.problem) }
+        precondition(matched.plan.ids == ["org.example.app.TEST"])
+        model.approve(matched)
+        try await until { !model.busy }
+        precondition(model.message.hasPrefix("Updated.") && model.problem.isEmpty)
+        model.matchInstalled = false
+        model.file = directory.appendingPathComponent("changed.ipa")
+        model.adapt = false
         precondition(model.requiresExtensionDecision)
-        model.policy = .strip
-        model.removed = Set(inspection.inventory.extensions.map(\.path))
+        model.adapt = true
+        model.chooseExtensions(removing: [inspection.inventory.extensions[0].path], separate: true)
+        precondition(model.expectedIDs.count == 2 && model.policy == .separate)
+        model.chooseExtensions(removing: Set(inspection.inventory.extensions.map(\.path)))
         precondition(model.readyForRegistration)
-        model.start(model.primaryAction)
+        model.begin()
         try await until { !model.busy }
         guard let request = model.registration else { throw Failure(model.problem) }
         model.approve(request)
         try await until { !model.busy }
         precondition(!model.managed && model.profiles.isEmpty && model.problem.contains("changed"))
         model.file = URL(fileURLWithPath: path)
-        model.start(model.primaryAction)
+        model.begin()
         try await until { !model.busy }
         guard let next = model.registration else { throw Failure(model.problem) }
         model.remember = true
@@ -142,7 +173,7 @@ struct Smoke {
                 model.teamID = "TEST"
                 model.deviceID = "fixture"
                 model.libraries = [directory.appendingPathComponent("Example.dylib")]
-                model.start(model.primaryAction)
+                model.begin()
                 try await until { !model.busy }
                 guard let request = model.registration else { throw Failure(model.problem) }
                 model.approve(request)
@@ -156,7 +187,7 @@ struct Smoke {
             model.deviceID = ""
             model.file = URL(fileURLWithPath: path)
             precondition(model.readyForRegistration)
-            model.start(model.primaryAction)
+            model.begin()
             try await until { !model.busy }
             precondition(model.registration == nil && model.configured && model.managed && !model.remember && !model.renew)
             precondition(model.installedApp?.path == "/Applications/iOS/Example.app" && model.problem.isEmpty)

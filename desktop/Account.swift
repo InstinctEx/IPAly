@@ -15,8 +15,12 @@ struct AccountEvent: Decodable {
     let numbers: [TrustedNumber]?
 }
 struct AccountPlan: Decodable {
-    let ids, new_ids: [String]
+    let ids, new_ids, source_ids: [String]
+    let personal: Bool
     let register_device, create_certificate: Bool
+    let installed_build: String?
+    let other_copy, storage_warning: Bool
+    let library_actions: [String]
     let digest: String
     let available: Int?
     let credentials: Credentials?
@@ -24,7 +28,8 @@ struct AccountPlan: Decodable {
     var insufficientCapacity: Bool { available.map { $0 >= 0 && $0 < new_ids.count } ?? false }
 }
 struct Credentials: Decodable {
-    let identity: String
+    let identity, bundle_id: String
+    let personal: Bool
     let input_digest: String
     let profiles: [String]
 }

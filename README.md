@@ -2,39 +2,81 @@
   <img src="docs/images/icon.png" width="112" alt="">
   <h1>IPAly</h1>
   <p><strong>Sideload your iOS builds from a Mac.</strong></p>
-  <p>Inspect an IPA, see which App IDs it needs, then sign and install it on an iPhone or Apple silicon Mac.</p>
-  <p><a href="#build-and-run">Build and run</a> · <a href="docs/desktop.md">Desktop guide</a> · <a href="docs/cli.md">CLI</a> · <a href="docs/privacy.md">Privacy</a></p>
+  <p>Install on iPhone or Apple silicon, update in place and refresh saved iPhone apps from your Mac.</p>
+  <p><a href="#build-and-run">Build and run</a> · <a href="docs/desktop.md">Desktop guide</a> · <a href="#refresh-an-iphone-app">Refresh</a> · <a href="docs/cli.md">CLI</a> · <a href="docs/privacy.md">Privacy</a></p>
 </div>
 
-![IPAly in dark mode showing an iPhone app with Share and Widget extensions and three candidate App IDs](docs/images/iphone.png)
+<p align="center"><img src="docs/images/iphone.png" width="480" alt="IPAly ready to install Daybreak on a test iPhone with two extensions kept under one App ID"></p>
 
-*The SwiftUI window with a synthetic app, account and test device. Screenshots use demo data throughout.*
+<p align="center"><em>All screenshots use demo apps, accounts and devices.</em></p>
 
-## Drop an IPA and click Sideload
+## Drop an IPA and click Start
 
-1. **Drop a file** or press **⌘O**. IPAly reads the bundle ID, version, extensions and libraries locally. You can inspect an app without signing in.
-2. **Choose the destination.** Connect an unlocked iPhone over USB or select **This Mac** on Apple silicon. Sign in with an Apple Account, or use a local development identity and profiles.
-3. **Click Sideload** or press **⌘Return**. IPAly reuses matching registrations and profiles. If Apple needs a new App ID, device registration or certificate, a single sheet lists the changes for approval.
+1. **Drop an IPA** or press **⌘O**. Leave **Extensions** as shown to keep everything under one App ID, or click the count to change the selection.
+2. **Connect your unlocked iPhone** over USB. IPAly selects a single connected phone automatically. Check the destination if you have multiple devices or want **This Mac**.
+3. **Click Start** or press Return. Sign in if prompted and tap **Trust** on your phone if asked. IPAly reuses existing resources and asks for approval before creating a certificate, registering a device or adding App IDs.
 
-IPAly signs a working copy and preserves your original IPA. Choose **Export IPA…** to save a signed archive. No companion app takes up a slot on your iPhone.
+IPAly signs a temporary copy. **Export IPA…** saves a signed archive separately. No companion app takes up a slot on your iPhone.
+
+## Update a sideloaded app
+
+Drop the newer IPA, select the same Apple team and click **Start**. IPAly looks for the exact development app identifier on the phone. **IPAly keeps the IPA’s original bundle ID by default.** Apple must allow your team to sign that ID. A different ID would create a separate installation.
+
+If your current copy uses a team suffix, open **Settings → Match installed team suffix** after selecting the IPA and iPhone. This only targets an existing matching app. Opening another IPA resets the choice. Saved refreshes keep the reviewed ID.
+
+Check the installed and selected builds before clicking **Update** or **Approve & Update**. If the screen offers a new installation when you expected an update, cancel and check your account and IPA. Custom bundle names may differ. IPAly never uninstalls an app to retry. Data retention and sign-in depend on iOS, the app and its entitlements.
+
+IPAly checks the installed app’s signing identity and login storage before updates and refreshes. If the new profile cannot retain access, refresh stops. Only a manual update can accept a possible sign-out. This does not recover previous sessions or prevent an app from expiring them. [How Keychain access works](docs/sign.md#login-storage)
+
+## Refresh an iPhone app
+
+<img align="right" width="42%" src="docs/images/refresh.png" alt="Saved apps showing Daybreak, Apple Account renewal, its expiry date and the Refresh button">
+
+1. Before installing or updating, open **Settings → Installation**. Turn on **Save inputs for refresh**. After selecting the device, team and extensions, enable **Renew profiles with Apple** for account renewal. Paired Wi-Fi is optional.
+2. Open **Saved apps** with the clock button. Check the bundle ID and expiry. Choose **Refresh…** to run it now.
+3. For automatic checks, click **Enable** next to **Hourly background refresh**. If it says **Disable**, checks are already on.
+
+Keep the Mac awake and the phone reachable. The scheduler checks at login and hourly, and attempts renewal during the final 48 hours. A direct renewal stops before reinstalling if Apple returns the same expiry.
+
+[Refresh setup, troubleshooting and local data](docs/refresh.md)
+
+<br clear="right">
 
 ## Know the App ID cost
 
-For an app with Share and Widget extensions, the choice looks like this.
+For an app with Share and Widget extensions, the default account workflow keeps both and requests one App ID. If the registration already exists, it can reuse it. IPAly never switches to extra registrations automatically.
 
-| Signing choice | Potential new IDs | What happens to the extensions |
+| Choice | Potential new IDs | Bundles included |
 | --- | ---: | --- |
-| Main only · default | 0–1 | Both need coverage from the main profile. An exact parent ID cannot cover child IDs. |
-| Remove selected · both checked | 0–1 | The working copy loses Share and Widget. |
-| Separate profiles | 0–3 | IPAly checks all three registrations and signs each bundle with its own profile. |
+| Default | 0–1 | Main app and all extensions |
+| Remove all | 0–1 | Main app only |
+| Use separate profiles | 0–3 | Main app, Share and Widget |
+
+iOS may reject a shared profile or prevent an extension from running. Keeping an extension preserves its files. Each feature still needs testing on the device.
+
+For apps signed by another team, IPAly adapts unsupported permissions without automatically renaming the app. Shared login, push notifications and other features may fail. A valid signature alone cannot guarantee launch.
 
 Frameworks and linked libraries use no additional App IDs. The offline estimate cannot tell how many registrations or active app slots remain.
 
+## Keep logins and extension data
+
+Update the installed copy in place with the same team, App ID prefix and bundle ID. IPAly preserves the installed app’s default Keychain group and checks access again on refresh. Keep **Adapt unsupported permissions** enabled to match shared Keychain requests between the app and its extensions.
+
+Shared files and preferences require the same registered App Group in the participating profiles. For team-suffixed updates IPAly also checks for the corresponding team-suffixed App Group. IPAly cannot grant the original publisher’s permissions or restore expired sessions. See [login storage](docs/sign.md#login-storage) for details.
+
+**If Photos says you’re signed out**, open the main app and confirm the account, then retry **Photos → Share**. Keep the Share extension selected. Leave **Allow this update even if it may sign me out** off to stop an update that would drop protected storage access. [What worked on iPhone](docs/sign.md#iphone-sharing-test)
+
+## Add a custom library
+
+Choose **Settings → Custom libraries → Add…**, select your `.dylib`, then click **Start**. IPAly uses the library’s internal name, so you can leave the downloaded filename alone. It reuses an existing link or adds one before signing the working copy. Your original IPA stays unchanged.
+
+Only add code you trust. It runs inside the app and can access its data. See [signing details](docs/sign.md) for supported formats.
+
 ## Run an iOS app on your Mac
 
-<img align="right" width="46%" src="docs/images/mac.png" alt="IPAly in light mode with This Mac and Open after install selected">
+<img align="right" width="46%" src="docs/images/mac.png" alt="IPAly in light mode with This Mac selected">
 
-**This Mac** checks the development profile against the Mac’s provisioning identifier. IPAly installs a signed wrapper in `/Applications/iOS` and opens it by default. Turn off **Open after install** to launch it later.
+**This Mac** checks the development profile against the Mac’s provisioning identifier. IPAly installs a signed wrapper in `/Applications/iOS` and opens it by default. In Settings, turn off **Open after install** to launch it later.
 
 Existing Mac apps are protected. To uninstall one, quit it, open that folder in Finder with **⇧⌘G**, then move the outer app to the Trash.
 
@@ -81,7 +123,12 @@ cargo run -- plan target/qa/Demo.ipa --json
 | --- | --- |
 | IPA inspection, registration planning and signing checks | Synthetic Rust fixtures and desktop smoke tests |
 | Mac installation | The project’s Preview sample launched via the Rust installer. The streamlined desktop flow uses a simulated account in tests. |
-| iPhone installation, upgrades and automatic renewal | Implemented, awaiting live device verification |
+| iPhone install and in-place update | Instagram launched with nine extensions retained. An in-place update preserved the signed-in accounts. |
+| Photos → Share | Worked after matching the team-suffixed App Group. During that update, Instagram reported signing back in via iCloud Keychain. |
+| Manual refresh | The tester remained signed in after **Refresh…**. The resulting expiry was not recorded. |
+| Scheduled refresh, Wi-Fi renewal and the other extensions | Awaiting individual device tests. |
+
+These observations cover one iPhone setup. No third-party IPA, login or provisioning profile is included.
 
 ## Verify
 

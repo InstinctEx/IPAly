@@ -489,6 +489,12 @@ pub(crate) fn ids(inv: &crate::Inventory, separate: bool) -> Result<Vec<String>>
     );
     Ok(plan.ids_requested)
 }
+pub struct RegistrationPolicy {
+    pub separate: bool,
+    pub adapt: bool,
+    pub for_install: bool,
+    pub match_installed: bool,
+}
 pub enum Request<'a> {
     Preview,
     Resolve,
@@ -499,15 +505,12 @@ pub fn request(
     ipa: &Path,
     team: &str,
     phone: Option<&str>,
-    separate: bool,
+    policy: RegistrationPolicy,
     removed: &[String],
     libraries: &[PathBuf],
     request: Request<'_>,
 ) -> Result<Value> {
-    ensure!(
-        removed.is_empty() || !separate,
-        "Choose one extension policy"
-    );
+    let separate = policy.separate;
     let _guard = crate::refresh::lock()?;
     let mac = phone.is_none();
     let id = phone
@@ -528,13 +531,56 @@ pub fn request(
     let mut inv = crate::package::unpack(&copy, tmp.path(), false)?;
     crate::package::omit(tmp.path(), &mut inv, false, removed)?;
     ensure!(
-        separate || inv.extensions.is_empty(),
+        policy.adapt || separate || inv.extensions.is_empty(),
         "The exact main profile cannot cover retained extensions. Remove them, choose separate profiles or supply a compatible wildcard profile."
     );
     let (libraries, library_hashes) = workflow::snapshot_libraries(tmp.path(), libraries)?;
-    crate::package::validate(tmp.path(), &inv, false, &libraries)?;
+    let library_actions = crate::package::validate(tmp.path(), &inv, false, &libraries)?;
+    let source_ids = ids(&inv, separate)?;
+    let personal = crate::sign::needs_personal_copy(tmp.path(), &inv, team, policy.adapt)?
+        || (!separate && !inv.extensions.is_empty())
+        || policy.match_installed;
+    if policy.match_installed {
+        ensure!(
+            policy.adapt && policy.for_install && !mac,
+            "Choose an installed phone app"
+        );
+        crate::package::personal_copy(tmp.path(), &mut inv, team)?;
+    } else if personal {
+        portal::validate_bundle_ids(&ids(&inv, true)?)?;
+    }
     let ids = ids(&inv, separate)?;
-    let input_digest = workflow::input_digest(&hash, &library_hashes, separate, removed)?;
+    let installed_build = if policy.for_install {
+        ensure!(!mac, "Choose an iPhone for updates");
+        usb::installed_build(device, &ids[0])?
+    } else {
+        None
+    };
+    ensure!(
+        !policy.match_installed || installed_build.is_some(),
+        "No matching team-suffixed app is installed. Turn off Match installed team suffix in Settings."
+    );
+    let alternate = crate::package::team_bundle_id(&source_ids[0], team);
+    let other_copy = policy.for_install
+        && !policy.match_installed
+        && installed_build.is_none()
+        && alternate != ids[0]
+        && usb::installed_build(device, &alternate)?.is_some();
+    let storage = if installed_build.is_some() {
+        Some(usb::installed_storage(device, &ids[0], false)?)
+    } else {
+        None
+    };
+    if let Some(old) = &storage {
+        old.check_owner(team, &ids[0])?;
+    }
+    let input_digest = workflow::input_digest(
+        &hash,
+        &library_hashes,
+        separate,
+        removed,
+        personal.then_some(team),
+    )?;
     let saved = required()?;
     saved.supports(team)?;
     ensure!(reachable()?, "The reviewed destination is unavailable");
@@ -545,6 +591,11 @@ pub fn request(
         let preview = portal::preview(&mut session, team, device, &ids).await?;
         let digest = workflow::hash_json(&(
             &preview,
+            policy.for_install,
+            policy.match_installed,
+            other_copy,
+            &storage,
+            &installed_build,
             &saved.adsid,
             &saved.remote_provider,
             team,
@@ -553,10 +604,21 @@ pub fn request(
             &input_digest,
         ))?;
         let mut plan = serde_json::to_value(&preview)?;
+        plan["library_actions"] = json!(library_actions);
+        plan["other_copy"] = other_copy.into();
+        plan["storage_warning"] = storage
+            .as_ref()
+            .is_some_and(|s| s.has_shared_storage())
+            .into();
+        plan["installed_build"] = json!(installed_build);
+        plan["source_ids"] = json!(source_ids);
+        plan["personal"] = personal.into();
         plan["digest"] = digest.clone().into();
         match request {
             Request::Preview => return Ok(plan),
-            Request::Resolve if !preview.can_reuse() => return Ok(plan),
+            Request::Resolve if other_copy || installed_build.is_some() || !preview.can_reuse() => {
+                return Ok(plan);
+            }
             Request::Resolve => {}
             Request::Approve(approval) => ensure!(
                 approval == digest,
@@ -564,6 +626,12 @@ pub fn request(
             ),
         }
         ensure!(reachable()?, "The reviewed destination is unavailable");
+        if policy.for_install {
+            ensure!(
+                usb::installed_build(device, &ids[0])? == installed_build,
+                "Installed app changed. Review again."
+            );
+        }
         let root = profile_root()?;
         let folder = tempfile::tempdir_in(&root)?;
         fs::set_permissions(folder.path(), fs::Permissions::from_mode(0o700))?;
@@ -577,8 +645,7 @@ pub fn request(
         )
         .await?;
         let _kept = folder.keep();
-        let credentials =
-            json!({"identity":identity,"profiles":profiles,"input_digest":input_digest});
+        let credentials = json!({"identity":identity,"profiles":profiles,"input_digest":input_digest,"personal":personal,"bundle_id":ids[0]});
         if matches!(request, Request::Resolve) {
             plan["credentials"] = credentials;
             Ok(plan)

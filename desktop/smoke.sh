@@ -8,7 +8,8 @@ python3 - "$file" <<'PY'
 import plistlib, sys, zipfile
 with zipfile.ZipFile(sys.argv[1], "w") as z:
     for component in ("", "Share", "Widget"):
-        suffix = f"PlugIns/{component}.appex/" if component else ""
+        folder = "Extensions" if component == "Widget" else "PlugIns"
+        suffix = f"{folder}/{component}.appex/" if component else ""
         identifier = "org.example.app" + ("." + component.lower() if component else "")
         z.writestr("Payload/Example.app/" + suffix + "Info.plist", plistlib.dumps({
             "CFBundleIdentifier": identifier, "CFBundleName": component or "Example"

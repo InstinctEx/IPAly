@@ -41,12 +41,20 @@ final class Workbench: ObservableObject {
     @Published var identities = [String]()
     @Published var profiles = [URL]()
     @Published var libraries = [URL]() { didSet { if libraries != oldValue && useAccount { invalidateProfiles() } } }
+    private var libraryArgs: [String] { libraries.flatMap { ["--library", $0.path] } }
     @Published var scheduled: Bool?
     @Published var wifiRefresh = false
     @Published var removed = Set<String>() { didSet { if removed != oldValue && useAccount { invalidateProfiles() } } }
     @Published var remember = false
     @Published var recipes = [Recipe]()
     @Published var openAfterInstall = true
+    @Published var matchInstalled = false { didSet { if matchInstalled != oldValue { invalidateProfiles() } } }
+    @Published var adapt = true { didSet { if adapt != oldValue && useAccount { invalidateProfiles() } } }
+    @Published var requestLogin = false
+    @Published var usbIssue = ""
+    var destinationChosen = false
+    private var preparedBundleID: String?
+    private var personalCopy = false
     @Published var activity = ""
     @Published var message = ""
     @Published private(set) var exportedIPA: URL?
@@ -71,54 +79,102 @@ final class Workbench: ObservableObject {
         if managed { identity = "" }
         managed = false
         preparedInputDigest = nil
+        preparedBundleID = nil
+        personalCopy = false
         renew = false
         profiles = []
         registration = nil
     }
 
+    var extensions: [Inspection.Component] { inventory?.inventory.extensions ?? [] }
+    var kept: [Inspection.Component] { extensions.filter { !removed.contains($0.path) } }
+    var expectedIDs: [String] {
+        let bundles = policy == .separate ? kept : []
+        return [inventory?.inventory.app.info.bundle_id].compactMap { $0 } + bundles.compactMap { $0.info.bundle_id }
+    }
+
+    func chooseExtensions(removing selection: Set<String>, separate: Bool = false) {
+        removed = selection
+        policy = kept.isEmpty ? .strip : (separate ? .separate : .main)
+        problem = ""
+        message = ""
+    }
+
+    var sharesProfile: Bool { useAccount && adapt && policy == .main && !kept.isEmpty }
+
     var requiresExtensionDecision: Bool {
-        guard useAccount, policy != .separate, let inventory else { return false }
+        guard useAccount, !adapt, policy != .separate, let inventory else { return false }
         return inventory.inventory.extensions.contains { !removed.contains($0.path) }
     }
 
     var readyForRegistration: Bool {
         guard useAccount, let inventory else { return false }
-        return account?.event == "ready" && account?.expired != true && !requiresExtensionDecision && !teamID.isEmpty && (useMac ? macAvailable : device != nil) && inventory.plan.new_registrations_max != nil
+        return account?.event == "ready" && account?.expired != true && !requiresExtensionDecision && !teamID.isEmpty && (useMac ? macAvailable : device != nil) && inventory.plan.new_registrations_max != nil && (policy != .separate || expectedIDs.count == kept.count + 1)
     }
 
     var needsSignIn: Bool { useAccount && (account == nil || account?.expired == true) }
     var primaryAction: SigningAction { useMac ? .macInstall : (!useAccount && device == nil ? .export : .install) }
     var actionHint: String {
-        if inventory == nil { return "Choose an IPA to get started." }
-        if configured || readyForRegistration {
-            if primaryAction == .export { return "Ready to export a signed IPA." }
-            return useMac ? "Existing apps won’t be replaced." : "Sideloading can update an existing app with this bundle ID."
-        }
-        if !useAccount { return "Select a signing identity and add the provisioning profiles." }
-        if needsSignIn { return accountLocked ? "Unlock the saved session to use this account." : "Sign in to sideload this app." }
-        if !useMac && device == nil { return "Connect and select an iPhone to prepare its profiles." }
-        if teamID.isEmpty { return "Choose a development team." }
-        if requiresExtensionDecision { return "Choose Separate profiles or remove the app extensions." }
-        return "Check the app and extension bundle IDs."
+        if inventory == nil { return "" }
+        if !useMac && device == nil && useAccount { return usbIssue.isEmpty ? "Connect and unlock your iPhone." : usbIssue }
+        if requiresExtensionDecision { return "Choose separate profiles or remove extensions." }
+        if needsSignIn { return accountLocked ? "Start will unlock your saved account." : "Sign in when prompted to continue." }
+        if useAccount && teamID.isEmpty { return "Choose a development team." }
+        if !useAccount && !configured { return "Choose an identity and profiles in Settings." }
+        if !configured && !readyForRegistration { return "Check the app and extension IDs." }
+        if primaryAction == .export { return "Choose where to save your signed IPA." }
+        if matchInstalled && useAccount && adapt && !useMac { return "Update the installed team-suffixed ID only." }
+        if sharesProfile { return "One App ID. Some extensions may not work." }
+        return useMac ? "Existing apps stay in place." : "You’ll review any matching app before updating."
+    }
+
+    var canStart: Bool {
+        guard inventory != nil, !requiresExtensionDecision else { return false }
+        if !useAccount { return configured }
+        return (useMac || device != nil) && (needsSignIn || readyForRegistration || configured)
+    }
+
+    func begin() {
+        guard canStart, !busy else { return }
+        if useAccount && accountLocked {
+            perform("Unlocking account…") { [self] in
+                setAccount(try await cli.read(["account", "status"]))
+                if needsSignIn { requestLogin = true }
+                else if readyForRegistration { try await proceed(primaryAction) }
+            }
+        } else if needsSignIn { requestLogin = true }
+        else { start(primaryAction) }
     }
 
     func start(_ action: SigningAction) {
-        guard registration == nil, let inventory, action == primaryAction || action == .export else { return }
+        guard registration == nil, inventory != nil, action == primaryAction || action == .export else { return }
+        guard configured || readyForRegistration else { return }
+        perform("Checking app…", cancellable: true) { [self] in
+            try await proceed(action)
+        }
+    }
+
+    private func proceed(_ action: SigningAction) async throws {
+        guard let inventory else { return }
         if action == .macInstall {
             let name = (inventory.inventory.app.path as NSString).lastPathComponent
             let target = URL(fileURLWithPath: "/Applications/iOS").appendingPathComponent(name)
             if FileManager.default.fileExists(atPath: target.path) {
-                problem = "An app named \(name) already exists in /Applications/iOS. It was left unchanged."
-                return
+                throw Failure("An app named \(name) already exists in /Applications/iOS. It was left unchanged.")
             }
         }
-        if configured {
-            perform("Checking profiles and application…", cancellable: true) { [self] in
-                try await checkSigning(action)
-            }
-        } else if useAccount && readyForRegistration {
-            resolveAccount(action)
+        if action == .install {
+            guard let phone = device else { throw Failure("Reconnect your iPhone.") }
+            activity = "Checking connection. Tap Trust on your iPhone if asked."
+            try await cli.run(["pair", phone.id])
+            guard !cancelled, deviceID == phone.id else { return }
         }
+        if action == .install && useAccount {
+            try await resolveAccount(action)
+        } else if useAccount && matchInstalled && action == .export {
+            try await resolveAccount(action)
+        } else if configured { try await checkSigning(action) }
+        else if useAccount { try await resolveAccount(action) }
     }
 
     func unlockAccount() {
@@ -147,54 +203,65 @@ final class Workbench: ObservableObject {
         }
     }
 
-    private var registrationArgs: [String] {
+    private func registrationArgs(_ action: SigningAction) -> [String] {
         guard let file else { return [] }
         var args = [file.path, "--team", teamID, "--mode", policy.mode]
+        if adapt { args.append("--adapt") }
+        if action == .install {
+            args.append("--for-install")
+            if matchInstalled && adapt { args.append("--match-installed") }
+        }
         args += useMac ? ["--mac"] : ["--device", deviceID]
-        if policy == .strip { args += removed.sorted().flatMap { ["--remove-extension", $0] } }
-        args += libraries.flatMap { ["--library", $0.path] }
+        args += removed.sorted().flatMap { ["--remove-extension", $0] }
+        args += libraryArgs
         return args
     }
 
-    private func resolveAccount(_ action: SigningAction) {
+    private func resolveAccount(_ action: SigningAction) async throws {
         guard readyForRegistration else { return }
-        let args = registrationArgs
-        perform("Checking existing registrations…", cancellable: true) { [self] in
-            let plan: AccountPlan = try await cli.read(["account", "resolve"] + args)
-            guard plan.ids.first == inventory?.inventory.app.info.bundle_id,
-                  Set(plan.ids) == Set(inventory?.plan.ids_requested ?? []) else {
-                throw Failure("App IDs changed. Reopen this IPA and inspect the new signing plan.")
-            }
-            guard !cancelled, registrationArgs == args else { return }
-            if plan.changesAccount {
-                registration = ProvisionRequest(plan: plan, arguments: args, teamID: teamID, action: action)
-            } else if let result = plan.credentials {
-                try await useProfiles(result, for: action)
-            } else {
-                throw Failure("No matching profiles returned. Check the selected team.")
-            }
+        let args = registrationArgs(action)
+        activity = "Checking signing options…"
+        let plan: AccountPlan = try await cli.read(["account", "resolve"] + args)
+        let matching = args.contains("--match-installed")
+        guard matching ? (plan.installed_build != nil && plan.personal) : plan.ids == expectedIDs,
+              plan.source_ids == expectedIDs, plan.ids.count == expectedIDs.count,
+              (!sharesProfile || plan.personal), plan.personal ? adapt : plan.ids == expectedIDs else {
+            throw Failure("App IDs changed. Open the IPA again.")
+        }
+        guard !cancelled, registrationArgs(action) == args else { return }
+        if plan.other_copy || plan.changesAccount || plan.installed_build != nil {
+            registration = ProvisionRequest(plan: plan, arguments: args, teamID: teamID, action: action)
+        } else if let result = plan.credentials {
+            try await useProfiles(result, plan: plan, for: action)
+        } else {
+            throw Failure("No matching profiles returned. Check the selected team.")
         }
     }
 
-    func approve(_ request: ProvisionRequest) {
-        guard !busy, registration?.id == request.id, request.arguments == registrationArgs,
+    func approve(_ request: ProvisionRequest, allowLoginReset: Bool = false) {
+        guard !busy, registration?.id == request.id, request.arguments == registrationArgs(request.action),
               !request.plan.insufficientCapacity else { return }
         registration = nil
-        perform("Applying approved Apple Account changes…") { [self] in
+        perform(request.plan.changesAccount ? "Applying approved Apple Account changes…" : "Checking the update…") { [self] in
             let result: Credentials = try await cli.read(["account", "prepare"] + request.arguments + ["--confirm", request.plan.digest])
-            guard request.arguments == registrationArgs else { return }
-            try await useProfiles(result, for: request.action)
+            guard request.arguments == registrationArgs(request.action) else { return }
+            try await useProfiles(result, plan: request.plan, for: request.action, allowLoginReset: allowLoginReset && request.plan.storage_warning)
         }
     }
 
-    private func useProfiles(_ result: Credentials, for action: SigningAction) async throws {
+    private func useProfiles(_ result: Credentials, plan: AccountPlan, for action: SigningAction, allowLoginReset: Bool = false) async throws {
+        guard result.personal == plan.personal, result.bundle_id == plan.ids.first else {
+            throw Failure("The approved app identity changed. Try again.")
+        }
+        personalCopy = result.personal
+        preparedBundleID = result.bundle_id
         preparedInputDigest = result.input_digest
         identity = result.identity
         if !identities.contains(identity) { identities.append(identity) }
         profiles = result.profiles.map { URL(fileURLWithPath: $0) }
         managed = true
         activity = "Checking profiles and application…"
-        try await checkSigning(action)
+        try await checkSigning(action, updateFrom: plan.installed_build, allowLoginReset: allowLoginReset)
     }
 
     func perform(_ text: String, cancellable: Bool = false,
@@ -221,7 +288,13 @@ final class Workbench: ObservableObject {
         activity = "Finishing the current check…"
     }
 
+    private var scanningAtLaunch = false
+    private var queuedIPA: URL?
+    var canOpen: Bool { (!busy || scanningAtLaunch) && registration == nil }
+
     func scan(initial: Bool = false) {
+        guard !busy else { return }
+        scanningAtLaunch = initial
         perform("Checking USB and Keychain…") { [self] in
             var failures = [String]()
             do {
@@ -230,7 +303,7 @@ final class Workbench: ObservableObject {
             } catch {
                 if initial && macAvailable { useMac = true }
                 devices = []
-                failures.append(error.localizedDescription)
+                usbIssue = error.localizedDescription
             }
             if device == nil { deviceID = devices.count == 1 ? devices[0].id : "" }
             do {
@@ -253,6 +326,11 @@ final class Workbench: ObservableObject {
                 catch { account = nil; if useAccount { invalidateProfiles() }; failures.append(error.localizedDescription) }
             }
             problem = failures.joined(separator: "\n")
+            scanningAtLaunch = false
+            if let queuedIPA {
+                self.queuedIPA = nil
+                Task { self.open(queuedIPA) }
+            }
         }
     }
 
@@ -265,10 +343,27 @@ final class Workbench: ObservableObject {
         }
     }
 
-    func pair() {
-        perform("Unlock your iPhone and accept Trust…") { [self] in
-            try await cli.run(["pair", deviceID])
-            message = "Paired. Scan again to update device details."
+    // Refresh only the USB list on attachment changes. Never touch the
+    // account, initiate pairing or retarget an operation during discovery.
+    func observeDevices() async {
+        guard !busy, registration == nil, !requestLogin else { return }
+        do {
+            let ids: [String] = try await cli.read(["device-ids"])
+            guard !busy, registration == nil, !requestLogin else { return }
+            usbIssue = ""
+            guard Set(ids) != Set(devices.map(\.id)) else { return }
+            let found: [Device] = try await cli.read(["devices"])
+            guard !busy, registration == nil, !requestLogin else { return }
+            let previous = deviceID
+            devices = found
+            if !destinationChosen && !found.isEmpty { useMac = false }
+            if device == nil {
+                if !previous.isEmpty && destinationChosen { deviceID = "" }
+                else { deviceID = found.count == 1 ? found[0].id : "" }
+            }
+            if !useMac { problem = ""; message = "" }
+        } catch {
+            if !busy { usbIssue = "USB unavailable. Check libimobiledevice." }
         }
     }
 
@@ -281,11 +376,13 @@ final class Workbench: ObservableObject {
     }
 
     func open(_ url: URL) {
-        guard !busy, registration == nil else { return }
+        guard canOpen else { return }
+        if scanningAtLaunch { queuedIPA = url; return }
         guard url.isFileURL, url.pathExtension.lowercased() == "ipa" else {
             problem = "Choose one local .ipa file."
             return
         }
+        matchInstalled = false
         file = url
         libraries = []
         removed = []
@@ -308,9 +405,13 @@ final class Workbench: ObservableObject {
         }
     }
 
-    private func checkSigning(_ action: SigningAction) async throws {
+    private func checkSigning(_ action: SigningAction, updateFrom: String? = nil, allowLoginReset: Bool = false) async throws {
         guard let file, configured, action == .export || action == primaryAction else { return }
         var args = [file.path, "--identity", identity, "--mode", policy.mode]
+        if personalCopy {
+            args += ["--personal-team", teamID]
+            if action == .install && matchInstalled && adapt { args.append("--match-installed") }
+        }
         if useMac {
             args.append("--mac")
         } else if action == .install {
@@ -320,15 +421,15 @@ final class Workbench: ObservableObject {
             if remember && managed && renew { args.append("--auto-renew") }
         }
         args += profiles.flatMap { ["--profile", $0.path] }
-        args += libraries.flatMap { ["--library", $0.path] }
-        if policy == .strip { args += removed.sorted().flatMap { ["--remove-extension", $0] } }
+        args += libraryArgs
+        args += removed.sorted().flatMap { ["--remove-extension", $0] }
         let summary: Review = try await cli.read(["preflight"] + args)
         if managed && summary.input_digest != preparedInputDigest {
             invalidateProfiles()
             throw Failure("The IPA or libraries changed since account preparation. Review registrations again.")
         }
         guard !cancelled else { return }
-        guard summary.bundle_id == inventory?.inventory.app.info.bundle_id,
+        guard summary.bundle_id == (preparedBundleID ?? inventory?.inventory.app.info.bundle_id),
               !managed || summary.team == teamID else {
             throw Failure("The app or signing team changed. Reopen this IPA.")
         }
@@ -349,9 +450,13 @@ final class Workbench: ObservableObject {
         } else if action == .install && remember {
             command += ["--remember"]
         }
-        activity = exporting ? "Signing and exporting…" : "Signing and installing on \(destinationLabel)…"
+        if action == .install, let updateFrom {
+            command.append("--update-from=\(updateFrom)")
+            if allowLoginReset { command.append("--allow-login-reset") }
+        }
+        activity = exporting ? "Signing and exporting…" : updateFrom != nil ? "Updating on \(destinationLabel)…" : "Signing and installing on \(destinationLabel)…"
         let receipt: Receipt = try await cli.read(command)
-        message = (exporting ? "Exported. " : "Installed. ") + receipt.summary
+        message = (exporting ? "Exported. " : updateFrom != nil ? "Updated. " : "Installed. ") + receipt.summary
         problem = receipt.warning ?? ""
         if let destination { exportedIPA = destination }
         else if action == .macInstall, let path = receipt.installed_app {

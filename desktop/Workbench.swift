@@ -1,12 +1,15 @@
 import SwiftUI
 
+typealias LocalState<Value> = SwiftUI.State<Value>
+
 @main
-struct Inspector: App {
+struct IPAly: App {
     var body: some Scene {
-        Window("IPAly", id: "workspace") {
+        Window("IPAly", id: "install") {
             Workspace()
         }
-        .defaultSize(width: 975, height: 715)
+        .defaultSize(width: 520, height: 565)
+        .windowResizability(.contentSize)
     }
 }
 
@@ -14,201 +17,221 @@ struct Workspace: View {
     @StateObject var model = Workbench()
     @LocalState private var targeted = false
     @LocalState private var showLibrary = false
-    @LocalState private var confirmPair = false
-    @LocalState private var signIn = false
-    @LocalState private var advanced = false
+    @LocalState private var showSettings = false
+    @LocalState private var showInfo = false
+    @LocalState private var showExtensions = false
+    @LocalState private var resumeLogin = false
+    @LocalState private var loginSucceeded = false
+    @Environment(\.scenePhase) private var phase
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(alignment: .top, spacing: 0) {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
-                        dropTarget
-                        if let inspected = model.inventory {
-                            InventoryCard(result: inspected, policy: model.policy, removed: $model.removed)
-                        } else {
-                            Label("Inspection stays on this Mac. Your original IPA is never overwritten.", systemImage: "lock")
-                                .font(.callout).foregroundStyle(.secondary)
-                        }
-                    }.frame(maxWidth: .infinity, alignment: .leading).padding(24)
+        VStack(spacing: 16) {
+            dropTarget
+            VStack(spacing: 0) {
+                row("Destination", model.useMac ? "macbook" : "iphone") { destination }
+                Divider().padding(.leading, 32)
+                row("Signing", "person.crop.circle") { account }
+                if !model.extensions.isEmpty {
+                    Divider().padding(.leading, 32)
+                    row("Extensions", "puzzlepiece.extension") { extensionActions }
                 }
-                Divider()
-                ScrollView {
-                    settings.padding(22)
-                }.frame(width: 352).background(.background)
             }
+            .padding(.horizontal, 16).padding(.vertical, 4)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 19))
             .disabled(model.busy)
-            Divider()
-            footer
+            bottom
         }
-        .frame(minWidth: 820, minHeight: 575)
-        .tint(.indigo)
+        .padding(.horizontal, 24).padding(.bottom, 22).padding(.top, 12)
+        .frame(minWidth: 470, maxWidth: 640, minHeight: 535, maxHeight: 760)
+        .background {
+            ZStack {
+                Color(nsColor: .windowBackgroundColor)
+                RadialGradient(colors: [.indigo.opacity(0.18), .clear], center: .topLeading, startRadius: 0, endRadius: 460)
+                RadialGradient(colors: [.cyan.opacity(0.13), .clear], center: .topTrailing, startRadius: 0, endRadius: 405)
+            }.ignoresSafeArea()
+        }
+        .dropDestination(for: URL.self) { urls, _ in
+            guard urls.count == 1, model.canOpen else { return false }
+            model.open(urls[0])
+            return true
+        } isTargeted: { targeted = $0 }
         .toolbar {
-            Button { model.scan() } label: { Label("Scan devices", systemImage: "arrow.clockwise") }
-                .help("Scan USB devices and signing identities (⌘R)")
-                .keyboardShortcut("r").disabled(model.busy)
             Button { showLibrary = true } label: { Label("Saved apps", systemImage: "clock.arrow.circlepath") }
-                .help("Manage saved refresh recipes").disabled(model.busy)
+                .help("Saved apps and refresh").disabled(model.busy)
+            Button { showSettings = true } label: { Label("Settings", systemImage: "slider.horizontal.3") }
+                .keyboardShortcut(",").help("Signing, libraries and refresh").disabled(model.busy)
         }
         .onAppear { model.scan(initial: true) }
-        .onOpenURL { model.open($0) }
-        .sheet(item: $model.registration) { request in
-            RegistrationSheet(model: model, request: request)
+        .task(id: phase) {
+            guard phase == .active else { return }
+            while !Task.isCancelled {
+                if !showSettings && !showExtensions && !showLibrary && !showInfo {
+                    await model.observeDevices()
+                }
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            }
         }
-        .sheet(isPresented: $signIn) {
-            SignInSheet(initialProvider: model.account?.provider) { model.setAccount($0, newLogin: true) }
+        .onOpenURL { model.open($0) }
+        .sheet(item: $model.registration) { RegistrationSheet(model: model, request: $0) }
+        .sheet(isPresented: $model.requestLogin, onDismiss: {
+            defer { resumeLogin = false; loginSucceeded = false }
+            if resumeLogin && loginSucceeded { model.begin() }
+        }) {
+            SignInSheet(initialProvider: model.account?.provider) {
+                model.setAccount($0, newLogin: true)
+                loginSucceeded = true
+            }
         }
         .sheet(isPresented: $showLibrary) { LibrarySheet(model: model) }
-        .alert("Pair this iPhone?", isPresented: $confirmPair) {
-            Button("Pair") { model.pair() }
-            Button("Cancel", role: .cancel) {}
-        } message: { Text("Unlock \(model.device?.label ?? "the device") and approve Trust to allow this Mac to communicate with it.") }
+        .sheet(isPresented: $showSettings) { SigningSettings(model: model) }
+        .sheet(isPresented: $showExtensions) { ExtensionSelection(model: model) }
+        .sheet(isPresented: $showInfo) {
+            if let result = model.inventory {
+                VStack(alignment: .trailing) {
+                    ScrollView { InventoryCard(result: result, policy: model.policy, removed: model.removed) }
+                    Button("Done") { showInfo = false }.keyboardShortcut(.defaultAction)
+                }.padding().frame(width: 470, height: 430)
+            }
+        }
     }
 
-    var dropTarget: some View {
-        VStack(spacing: 12) {
+    private func row<Content: View>(_ title: String, _ symbol: String, @ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: symbol).font(.system(size: 17)).frame(width: 22).foregroundStyle(.secondary)
+            Text(title).fontWeight(.medium)
+            Spacer(minLength: 4)
+            content()
+        }.frame(minHeight: 46)
+    }
+
+    private var dropTarget: some View {
+        VStack(spacing: 10) {
             Image(systemName: model.inventory == nil ? "shippingbox.fill" : "checkmark.seal.fill")
-                .font(.system(size: 44, weight: .medium))
-                .foregroundStyle(.indigo.gradient)
-                .padding(14).background(.indigo.opacity(0.10), in: Circle())
+                .font(.system(size: 34, weight: .medium))
+                .foregroundStyle(.white)
+                .frame(width: 68, height: 68)
+                .background(LinearGradient(colors: [.init(red: 0.47, green: 0.54, blue: 1), .indigo], startPoint: .topLeading, endPoint: .bottomTrailing), in: RoundedRectangle(cornerRadius: 18))
+                .shadow(color: .indigo.opacity(0.22), radius: 8, y: 5)
                 .accessibilityHidden(true)
-            Text(model.file?.lastPathComponent ?? "Drop an IPA here")
-                .font(.system(size: 21, weight: .semibold)).lineLimit(2).truncationMode(.middle)
-            if model.file == nil {
-                Text("Choose an app to sideload on your Mac or iPhone.")
-                    .multilineTextAlignment(.center).foregroundStyle(.secondary)
+            if let app = model.inventory?.inventory.app {
+                HStack(spacing: 6) {
+                    Text(app.title).font(.title2.bold()).lineLimit(1)
+                    Button { showInfo = true } label: { Label("App details", systemImage: "info.circle") }
+                        .buttonStyle(.plain).labelStyle(.iconOnly).foregroundStyle(.secondary)
+                }
+                Text([app.info.version, app.info.bundle_id].compactMap { $0 }.joined(separator: "  ·  "))
+                    .font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+            } else {
+                Text("Drop an IPA here").font(.title2.bold())
             }
-            Button(model.file == nil ? "Choose IPA…" : "Change IPA…") {
+            Button(model.inventory == nil ? "Choose IPA…" : "Change IPA…") {
                 if let url = model.choose("ipa", title: "Choose an iOS app").first { model.open(url) }
             }.controlSize(.large).keyboardShortcut("o")
         }
-        .frame(maxWidth: .infinity, minHeight: model.file == nil ? 322 : 185)
-        .padding(12)
-        .background(.indigo.opacity(targeted ? 0.16 : 0.035), in: RoundedRectangle(cornerRadius: 18))
-        .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(.indigo.opacity(targeted ? 1 : 0.45), style: StrokeStyle(lineWidth: 1.5, dash: [6, 5])))
-        .dropDestination(for: URL.self) { urls, _ in
-            guard urls.count == 1, let url = urls.first, !model.busy else { return false }
-            model.open(url)
-            return true
-        } isTargeted: { targeted = $0 }
+        .padding(14).frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.indigo.opacity(targeted ? 0.14 : 0.025), in: RoundedRectangle(cornerRadius: 24))
+        .overlay {
+            if targeted || model.inventory == nil {
+                RoundedRectangle(cornerRadius: 24).strokeBorder(.indigo.opacity(targeted ? 1 : 0.42), style: StrokeStyle(lineWidth: targeted ? 2 : 1.3, dash: [6, 5]))
+            }
+        }.disabled(!model.canOpen)
     }
 
-    var settings: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Label("Destination", systemImage: model.useMac ? "macbook" : "iphone").font(.headline)
+    private var destination: some View {
+        Menu {
             if model.macAvailable {
-                Picker("Destination", selection: $model.useMac) {
-                    Text("iPhone").tag(false)
-                    Text("This Mac").tag(true)
-                }.pickerStyle(.segmented).labelsHidden()
+                Button("This Mac", systemImage: "macbook") { model.destinationChosen = true; model.useMac = true }
             }
-            if model.useMac {
-                Toggle("Open after install", isOn: $model.openAfterInstall)
-                Text("Installs in /Applications/iOS.")
-                    .foregroundStyle(.secondary)
-            } else if model.devices.isEmpty {
-                Text("Connect and unlock an iPhone, then press ⌘R. You can export with local profiles while disconnected.")
-                    .foregroundStyle(.secondary)
-            } else {
-                HStack {
-                    Picker("Device", selection: $model.deviceID) {
-                        Text("Select device").tag("")
-                        ForEach(model.devices) { Text($0.label).tag($0.id) }
-                    }.labelsHidden()
-                    Button("Pair…") { confirmPair = true }.disabled(model.device == nil)
+            if model.devices.isEmpty {
+                Button("iPhone via USB", systemImage: "iphone") { model.destinationChosen = true; model.useMac = false }
+            }
+            ForEach(model.devices) { device in
+                Button(device.label, systemImage: "iphone") {
+                    model.destinationChosen = true
+                    model.useMac = false
+                    model.deviceID = device.id
                 }
             }
-            Divider()
-            Label("Signing", systemImage: "signature").font(.headline)
-            if model.inventory?.inventory.extensions.isEmpty == false {
-                Picker("Extensions", selection: $model.policy) {
-                    ForEach(Policy.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }.onChange(of: model.policy) { if !model.busy { model.inspect() } }
-            }
-            Picker("Signing source", selection: $model.useAccount) {
-                Text("Apple Account").tag(true)
-                Text("Local profiles").tag(false)
-            }.pickerStyle(.segmented).labelsHidden()
-            if model.useAccount {
-                AccountPanel(model: model, signIn: $signIn)
-            } else {
-                Picker("Identity", selection: $model.identity) {
-                    Text("Choose Keychain identity").tag("")
-                    ForEach(model.identities, id: \.self) { Text("Apple Development · …\($0.suffix(8))").tag($0) }
-                }
-                if model.identities.isEmpty {
-                    Text("Add a development identity to Keychain and press ⌘R, or choose Apple Account.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Inputs(title: "Profiles", ext: "mobileprovision", urls: $model.profiles, model: model)
-                Text("Add the main profile first, then any extension profiles.").font(.caption).foregroundStyle(.secondary)
-            }
-            Divider()
-            DisclosureGroup("Advanced options", isExpanded: $advanced) {
-                VStack(alignment: .leading, spacing: 10) {
-                    Inputs(title: "Custom libraries", ext: "dylib", urls: $model.libraries, model: model)
-                    Text("Use trusted iOS libraries referenced by the app.").font(.caption).foregroundStyle(.secondary)
-                    if !model.useMac {
-                        Toggle("Save inputs for refresh", isOn: $model.remember)
-                        if model.remember {
-                            Toggle("Allow paired Wi-Fi for refresh", isOn: $model.wifiRefresh)
-                            if model.useAccount {
-                                Toggle("Renew profiles with Apple", isOn: $model.renew)
-                            }
-                        }
-                    }
-                }.padding(.top, 8)
-            }
+        } label: {
+            Text(model.useMac ? "This Mac" : model.device?.name ?? (model.devices.isEmpty ? "Connect iPhone" : "Choose iPhone"))
+                .lineLimit(1).truncationMode(.middle)
+        }.fixedSize(horizontal: false, vertical: true).frame(maxWidth: 200, alignment: .trailing)
+        .accessibilityLabel("Destination")
+    }
 
+    @ViewBuilder private var account: some View {
+        if !model.useAccount {
+            Button("Local profiles…") { showSettings = true }
+        } else if model.needsSignIn {
+            Button(model.accountLocked ? "Unlock account…" : "Sign in…") {
+                resumeLogin = false
+                if model.accountLocked { model.unlockAccount() } else { model.requestLogin = true }
+            }.buttonStyle(.link)
+        } else if (model.account?.teams?.count ?? 0) > 1 {
+            Picker("Team", selection: $model.teamID) {
+                Text("Choose team").tag("")
+                ForEach(model.account?.teams ?? []) { Text($0.name).tag($0.id) }
+            }.labelsHidden().frame(maxWidth: 200)
+        } else {
+            Button { showSettings = true } label: {
+                Label("Signed in", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+            }.buttonStyle(.plain).help("Account settings")
         }
     }
 
-    var footer: some View {
-        HStack(spacing: 12) {
+    private var extensionActions: some View {
+        Button {
+            showExtensions = true
+        } label: {
+            let count = model.kept.count
+            let ids = model.policy == .separate ? count + 1 : 1
+            Text(model.requiresExtensionDecision ? "Choose…" : "\(count) kept · \(ids) App \(ids == 1 ? "ID" : "IDs")…")
+        }
+    }
+
+    @ViewBuilder private var bottom: some View {
+        VStack(spacing: 10) {
             if model.busy {
-                ProgressView().controlSize(.small).accessibilityLabel(model.activity)
-                Text(model.activity)
-                if model.canCancel { Button("Cancel") { model.cancel() }.keyboardShortcut(.cancelAction) }
-            } else if !model.problem.isEmpty || !model.message.isEmpty {
-                ScrollView {
-                    VStack(alignment: .leading) {
-                        if !model.message.isEmpty { Text(model.message) }
-                        if !model.problem.isEmpty { Label(model.problem, systemImage: "exclamationmark.triangle").foregroundStyle(.orange) }
-                    }.frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
-                }.frame(height: 52)
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text(model.activity).lineLimit(2)
+                    if model.canCancel { Button("Cancel") { model.cancel() }.keyboardShortcut(.cancelAction) }
+                }.frame(minHeight: 46)
             } else {
-                Label(model.actionHint, systemImage: "info.circle").foregroundStyle(.secondary)
-            }
-            Spacer()
-            if !model.busy {
-                if let url = model.installedApp {
-                    Button("Open App") {
-                        if !NSWorkspace.shared.open(url) {
-                            model.problem = "Couldn’t open the installed app. Check its profile and compatibility."
-                            NSWorkspace.shared.activateFileViewerSelecting([url])
-                        }
+                if !model.problem.isEmpty || !model.message.isEmpty {
+                    ScrollView {
+                        Text(model.problem.isEmpty ? model.message : model.problem)
+                            .foregroundStyle(model.problem.isEmpty ? Color.secondary : .orange)
+                            .textSelection(.enabled).frame(maxWidth: .infinity)
+                    }.frame(height: 44)
+                } else if !model.actionHint.isEmpty {
+                    Text(model.actionHint).font(.callout).foregroundStyle(.secondary).lineLimit(2)
+                }
+                HStack(spacing: 12) {
+                    if let url = model.installedApp {
+                        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                    } else if let url = model.exportedIPA {
+                        Button("Show export") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                    } else if model.primaryAction != .export && (model.configured || model.readyForRegistration) {
+                        Button("Export IPA…") { model.start(.export) }
                     }
-                } else if let url = model.exportedIPA {
-                    Button("Show export") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-                }
-                if model.exportedIPA == nil && (model.configured || model.readyForRegistration) && model.primaryAction != .export {
-                    Button("Export IPA…") { model.start(.export) }
-                }
-                if model.inventory != nil && model.needsSignIn {
-                    Button(model.accountLocked ? "Unlock account…" : "Sign in…") {
-                        if model.accountLocked { model.unlockAccount() } else { signIn = true }
-                    }.buttonStyle(.borderedProminent)
-                } else if model.inventory != nil {
-                    Button(model.primaryAction == .export ? "Export IPA…" : "Sideload") {
-                        model.start(model.primaryAction)
+                    if #available(macOS 26, *) {
+                        startButton.buttonStyle(.glassProminent)
+                    } else {
+                        startButton.buttonStyle(.borderedProminent)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(!(model.configured || model.readyForRegistration))
-                }
+                }.controlSize(.large)
             }
-        }.padding(.horizontal, 22).frame(minHeight: 74).controlSize(.large)
+        }.frame(maxWidth: .infinity, minHeight: 65).multilineTextAlignment(.center)
+    }
+
+    private var startButton: some View {
+        Button {
+            resumeLogin = model.needsSignIn
+            model.begin()
+        } label: {
+            Text(model.primaryAction == .export ? "Export IPA…" : "Start")
+                .font(.headline).frame(maxWidth: .infinity, minHeight: 26)
+        }.tint(.indigo).keyboardShortcut(.defaultAction).disabled(!model.canStart)
     }
 }
-
-typealias LocalState<Value> = SwiftUI.State<Value>

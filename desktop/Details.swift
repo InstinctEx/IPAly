@@ -30,7 +30,7 @@ struct Inputs: View {
 struct InventoryCard: View {
     let result: Inspection
     let policy: Policy
-    @Binding var removed: Set<String>
+    let removed: Set<String>
     var body: some View {
         let inv = result.inventory
         VStack(alignment: .leading, spacing: 11) {
@@ -43,24 +43,17 @@ struct InventoryCard: View {
             Text("Version \(inv.app.info.version ?? "unknown")  ·  Minimum iOS \(inv.app.info.minimum_os ?? "unknown")")
                 .foregroundStyle(.secondary)
             Divider()
-            LabeledContent("Potential new App IDs", value: result.plan.new_registrations_max.map { "0–\($0)" } ?? "Unknown")
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Potential new App IDs")
-                .accessibilityValue(result.plan.new_registrations_max.map { "Zero to \($0)" } ?? "Unknown")
-            Text("Account capacity unknown. Local signing uses existing profiles.").font(.caption).foregroundStyle(.secondary)
-            ForEach(result.plan.ids_requested, id: \.self) { Text($0).font(.callout.monospaced()) }
-            Divider()
+            let retained = inv.extensions.filter { !removed.contains($0.path) }
+            let count = 1 + (policy == .separate ? retained.count : 0)
+            LabeledContent("Potential new App IDs", value: result.plan.new_registrations_max == nil ? "Unknown" : "0–\(count)")
+            Text("Capacity is checked when you start.").font(.caption).foregroundStyle(.secondary)
             ForEach(inv.extensions, id: \.path) { item in
-                if policy == .strip {
-                    Toggle("Remove " + item.title, isOn: Binding(get: { removed.contains(item.path) }, set: { chosen in
-                        if chosen { removed.insert(item.path) } else { removed.remove(item.path) }
-                    }))
-                } else { LabeledContent(item.title, value: item.info.bundle_id ?? "Unknown ID") }
+                LabeledContent(item.title, value: removed.contains(item.path) ? "Removed from copy" : item.info.bundle_id ?? "Unknown ID")
             }
             DisclosureGroup("\(inv.frameworks.count) \(inv.frameworks.count == 1 ? "framework" : "frameworks") · \(inv.libraries.count) \(inv.libraries.count == 1 ? "library" : "libraries")") {
                 ForEach(inv.frameworks + inv.libraries, id: \.self) { Text($0).font(.caption) }
             }
-            let warnings = result.plan.visibleWarnings(removing: removed)
+            let warnings = result.plan.visibleWarnings(removing: policy == .separate ? Set(inv.extensions.map(\.path)) : removed)
             ForEach(warnings.indices, id: \.self) { index in
                 Label(warnings[index], systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.orange)
@@ -122,6 +115,101 @@ struct LibrarySheet: View {
             Button("Cancel", role: .cancel) {}
         } message: { item in
             Text("\(item.bundle_id) on device …\(item.device.suffix(6)). " + (forget ? "The installed app stays on your device." : "Team \(item.team) · \(item.options.policy). Added libraries: \(item.libraries.isEmpty ? "None" : item.libraries.joined(separator: ", ")). Uses \(renewed.isEmpty ? (item.options.auto_renew == true ? "Apple Account" : "saved") : "replacement") profiles. No new registrations. \(item.paused ? "May restore an older version and resume automatic refresh." : "")"))
+        }
+    }
+}
+
+struct ExtensionSelection: View {
+    @ObservedObject var model: Workbench
+    @Environment(\.dismiss) private var dismiss
+    @LocalState private var removed = Set<String>()
+    @LocalState private var separate = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Keep extensions").font(.title2.bold())
+            let singleAllowed = !model.useAccount || model.adapt
+            let count = model.extensions.count - removed.count
+            Toggle("Use separate profiles", isOn: $separate).disabled(!singleAllowed || count == 0)
+            Text(count == 0 ? "Only the main app will be installed." : separate ? "Each kept extension needs its own profile." : model.useAccount ? "All kept extensions share one profile. iOS may reject the install or disable features." : "Your profile must cover each kept extension.").foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button("Keep all") { removed = [] }
+                Button("Remove all") { removed = Set(model.extensions.map(\.path)) }
+                Spacer()
+                Text(!separate || count == 0 ? "1 App ID" : "Up to \(1 + count) App IDs").foregroundStyle(.secondary)
+            }
+            List(model.extensions, id: \.path) { item in
+                Toggle(isOn: Binding(get: { !removed.contains(item.path) }, set: { keep in
+                    if keep { removed.remove(item.path) } else { removed.insert(item.path) }
+                })) {
+                    VStack(alignment: .leading) {
+                        Text(item.title).fontWeight(.medium)
+                        Text(item.info.bundle_id ?? item.path).font(.caption).foregroundStyle(.secondary)
+                    }.padding(.vertical, 4)
+                }
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Done") { model.chooseExtensions(removing: removed, separate: separate); dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }.onAppear {
+            removed = model.removed
+            separate = model.policy == .separate || (model.useAccount && !model.adapt)
+        }.padding(24).frame(width: 460, height: 470)
+    }
+}
+
+struct SigningSettings: View {
+    @ObservedObject var model: Workbench
+    @Environment(\.dismiss) private var dismiss
+    @LocalState private var signIn = false
+    var body: some View {
+        VStack {
+            Form {
+                Section("Signing") {
+                    Picker("Source", selection: $model.useAccount) {
+                        Text("Apple Account").tag(true)
+                        Text("Local profiles").tag(false)
+                    }
+                    if model.useAccount {
+                        AccountPanel(model: model, signIn: $signIn)
+                        Toggle("Adapt unsupported permissions", isOn: $model.adapt)
+                        if !model.useMac && model.adapt {
+                            Toggle("Match installed team suffix", isOn: $model.matchInstalled)
+                            Text("Off keeps the original bundle ID. Turn on only to update an existing team-suffixed app. Resets when you open another IPA.").font(.caption).foregroundStyle(.secondary)
+                        }
+                        Text("Apple must allow the selected ID. IPAly won’t substitute another ID. Shared login and push notifications may be unavailable.").font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Picker("Identity", selection: $model.identity) {
+                            Text("Choose identity").tag("")
+                            ForEach(model.identities, id: \.self) { Text("Apple Development · …\($0.suffix(8))").tag($0) }
+                        }
+                        Inputs(title: "Profiles · main first", ext: "mobileprovision", urls: $model.profiles, model: model)
+                    }
+                }
+                Section("Installation") {
+                    if model.useMac {
+                        Toggle("Open after install", isOn: $model.openAfterInstall)
+                    } else {
+                        Toggle("Save inputs for refresh", isOn: $model.remember)
+                        if model.remember {
+                            Toggle("Allow paired Wi-Fi for refresh", isOn: $model.wifiRefresh)
+                            if model.useAccount { Toggle("Renew profiles with Apple", isOn: $model.renew) }
+                        }
+                    }
+                    Inputs(title: "Custom libraries", ext: "dylib", urls: $model.libraries, model: model)
+                    Text("Selected libraries load when the app starts. Use trusted code only. Matching libraries replace the embedded version in the working copy.").font(.caption).foregroundStyle(.secondary)
+                }
+            }.formStyle(.grouped).disabled(model.busy)
+            HStack {
+                if !model.problem.isEmpty { Text(model.problem).foregroundStyle(.orange).lineLimit(3) }
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }.padding([.horizontal, .bottom], 20)
+        }.frame(width: 470, height: 520)
+        .sheet(isPresented: $signIn) {
+            SignInSheet(initialProvider: model.account?.provider) { model.setAccount($0, newLogin: true) }
         }
     }
 }

@@ -78,6 +78,111 @@ fn list<'a>(dict: &'a Dictionary, key: &str) -> Result<&'a [Value]> {
         .with_context(|| format!("Missing {key}"))
 }
 
+const CONTAINERS: &str = "com.apple.security.application-groups";
+
+#[derive(serde::Deserialize, Serialize)]
+pub(crate) struct Storage {
+    #[serde(rename = "application-identifier")]
+    application: String,
+    #[serde(rename = "com.apple.developer.team-identifier")]
+    team: String,
+    #[serde(default, rename = "keychain-access-groups")]
+    groups: Vec<String>,
+    #[serde(default, rename = "com.apple.security.application-groups")]
+    containers: Vec<String>,
+}
+
+impl Storage {
+    pub(crate) fn check_owner(&self, team: &str, bundle: &str) -> Result<()> {
+        ensure!(
+            self.team == team
+                && self
+                    .application
+                    .split_once('.')
+                    .is_some_and(|(prefix, id)| !prefix.is_empty() && id == bundle),
+            "Installed app belongs to another signing identity. Select its original team and bundle ID."
+        );
+        Ok(())
+    }
+
+    pub(crate) fn has_shared_storage(&self) -> bool {
+        !self.containers.is_empty() || self.groups.iter().any(|g| g != &self.application)
+    }
+
+    // Only restore existing, concrete groups for the same installed host.
+    // Group order matters: iOS uses the first entry as the default.
+    fn retain(&self, profile: &Profile, claims: &mut Dictionary, allow_reset: bool) -> Result<()> {
+        ensure!(
+            text(claims, APP_ID)? == self.application && text(claims, TEAM)? == self.team,
+            "The App ID prefix or team changed. Update stopped to protect login storage."
+        );
+        if self.groups.is_empty()
+            && !allow_reset
+            && let Some(first) = claims
+                .get(GROUPS)
+                .and_then(Value::as_array)
+                .and_then(|v| v.first())
+        {
+            ensure!(
+                first.as_string() == Some(&self.application),
+                "The default login group would change. Update stopped before signing."
+            );
+        }
+        for (key, previous) in [(GROUPS, &self.groups), (CONTAINERS, &self.containers)] {
+            if previous.is_empty() {
+                continue;
+            }
+            let grants = profile.grants.get(key).and_then(Value::as_array);
+            let mut retained = Vec::new();
+            for name in previous {
+                let value = Value::String(name.clone());
+                let own = name == &self.application;
+                let compatible = !name.is_empty()
+                    && !name.contains('*')
+                    && grants.is_some_and(|list| {
+                        list.iter().any(|v| {
+                            // Never expand a wildcard into new groups. Only the exact
+                            // installed host's existing, concrete groups are candidates.
+                            v == &value
+                                || (key == GROUPS
+                                    && name
+                                        .strip_prefix(&profile.prefix)
+                                        .is_some_and(|tail| tail.starts_with('.'))
+                                    && authorized(v, &value))
+                        })
+                    });
+                if compatible {
+                    retained.push(value);
+                } else if key == GROUPS && own && previous.len() == 1 {
+                    // The app always has its implicit private access group.
+                    continue;
+                } else {
+                    ensure!(
+                        allow_reset,
+                        "This profile cannot preserve the installed app’s login storage. Stopped before signing. Review the shared storage option in a manual update."
+                    );
+                    if key == GROUPS {
+                        retained.clear();
+                        break;
+                    }
+                }
+            }
+            if !retained.is_empty() {
+                // Keep the installed default first, then append newly approved groups.
+                if let Some(extra) = claims.get(key).and_then(Value::as_array) {
+                    for value in extra {
+                        if !retained.contains(value) {
+                            retained.push(value.clone());
+                        }
+                    }
+                }
+                claims.insert(key.into(), Value::Array(retained));
+            }
+        }
+        Ok(())
+    }
+}
+
 struct Profile {
     raw: Vec<u8>,
     grants: Dictionary,
@@ -129,7 +234,7 @@ fn validate(
             devices
                 .iter()
                 .filter_map(Value::as_string)
-                .any(|s| s.eq_ignore_ascii_case(id)),
+                .any(|s| crate::portal::same_device(s, id)),
             "Selected device is missing from profile"
         );
     }
@@ -181,6 +286,212 @@ fn authorized(grant: &Value, claim: &Value) -> bool {
     }
 }
 
+// Shared groups cannot be mapped to the default group without changing the
+// app's data sharing semantics. Reject these before requesting portal resources.
+fn check_keychain_groups(claims: &Dictionary) -> Result<()> {
+    if let Some(value) = claims.get(GROUPS) {
+        let groups = value
+            .as_array()
+            .context("Malformed Keychain access groups")?;
+        ensure!(
+            groups
+                .iter()
+                .all(|group| group.as_string().is_some() && Some(group) == claims.get(APP_ID)),
+            "IPAly cannot sign this build with shared Keychain groups. Use a build that only needs its own Keychain group."
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn needs_personal_copy(
+    root: &Path,
+    inv: &crate::Inventory,
+    team: &str,
+    adapt: bool,
+) -> Result<bool> {
+    let mut personal = false;
+    for bundle in std::iter::once(&inv.app).chain(&inv.extensions) {
+        let claims = Mac
+            .claims(&root.join(&bundle.path))
+            .with_context(|| format!("Inspect signature for {}", bundle.label()))?;
+        if adapt
+            && (claims
+                .get(TEAM)
+                .and_then(Value::as_string)
+                .is_some_and(|id| id != team)
+                || check_keychain_groups(&claims).is_err())
+        {
+            personal = true;
+        } else {
+            check_keychain_groups(&claims).with_context(|| format!("Check {}", bundle.label()))?;
+        }
+    }
+    Ok(personal)
+}
+
+// A wildcard must never let a downloaded IPA nominate another app's Keychain.
+// Only map a shared request to a stable group scoped to this host, or use a
+// literal profile grant. File containers require the actual registered name.
+fn requested_groups<'a>(source: &'a Dictionary, key: &str) -> impl Iterator<Item = &'a str> {
+    source
+        .get(key)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_string)
+        .filter(|s| !s.is_empty() && !s.contains('*'))
+}
+
+fn explicit(profile: &Profile, key: &str, name: &str) -> bool {
+    requested_groups(&profile.grants, key).any(|s| s == name)
+}
+
+fn shared_keychain(host: &Profile, main_id: &str, name: &str) -> Result<String> {
+    let digest = crate::workflow::hash_json(&(main_id, name))?;
+    Ok(format!("{}.shared.{}", host.prefix, &digest[..32]))
+}
+
+struct Sharing<'a> {
+    host: &'a Profile,
+    main_id: &'a str,
+    source: &'a Dictionary,
+    children: BTreeSet<&'a str>,
+    previous: Option<(&'a Storage, bool)>,
+}
+
+impl Sharing<'_> {
+    fn apply(
+        &self,
+        profile: &Profile,
+        source: &Dictionary,
+        claims: &mut Dictionary,
+        child: bool,
+    ) -> Result<()> {
+        let own = text(claims, APP_ID)?.to_owned();
+        let mut groups = Vec::<Value>::new();
+        let mut containers = Vec::<Value>::new();
+        // A matched installation can own group.<original bundle>.<team>.
+        // Resolve only the host's own requested group, never an arbitrary
+        // container from the profile. Both profiles must grant the mapped ID.
+        let team_suffix = format!(".{}", self.host.summary.team);
+        let original = self.main_id.strip_suffix(&team_suffix);
+        let team_group = format!("group.{}", self.main_id);
+        for name in requested_groups(source, CONTAINERS) {
+            let host_request = requested_groups(self.source, CONTAINERS).any(|g| g == name);
+            let mapped =
+                host_request && original.is_some_and(|id| name.strip_prefix("group.") == Some(id));
+            let installed = |id: &str| {
+                self.previous
+                    .is_some_and(|(old, _)| old.containers.iter().any(|g| g == id))
+            };
+            let target = if mapped
+                && explicit(self.host, CONTAINERS, &team_group)
+                && (installed(&team_group) || !explicit(self.host, CONTAINERS, name))
+            {
+                team_group.as_str()
+            } else {
+                name
+            };
+            if child && self.previous.is_some_and(|(_, reset)| !reset) {
+                for prior in [Some(name), mapped.then_some(team_group.as_str())]
+                    .into_iter()
+                    .flatten()
+                {
+                    ensure!(
+                        !installed(prior) || explicit(profile, CONTAINERS, prior),
+                        "The extension profile no longer permits a shared App Group. Update stopped before signing."
+                    );
+                }
+            }
+            if explicit(profile, CONTAINERS, target)
+                && !containers
+                    .iter()
+                    .any(|v: &Value| v.as_string() == Some(target))
+            {
+                containers.push(target.into());
+            }
+        }
+        let allowed = |p: &Profile, name: &str| {
+            p.grants
+                .get(GROUPS)
+                .is_some_and(|grant| authorized(grant, &Value::Array(vec![name.into()])))
+        };
+        let private = Value::String(own.clone());
+        // A shared-profile child has the same implicit private default as its
+        // host. Preserve that default on upgrades from earlier IPAly builds.
+        let keep_private = self.previous.is_some_and(|(old, _)| {
+            old.application == own && old.groups.first().is_none_or(|g| g == &own)
+        });
+        if keep_private && allowed(profile, &own) {
+            groups.push(private.clone());
+        }
+        for name in requested_groups(source, GROUPS) {
+            let shared = self.children.contains(name)
+                && requested_groups(self.source, GROUPS).any(|g| g == name);
+            let target = if name == own {
+                own.clone()
+            } else if shared {
+                // Both targets must choose the same name even if the child has
+                // a narrower grant. Never substitute a second, disconnected group.
+                let scoped = shared_keychain(self.host, self.main_id, name)?;
+                let was_scoped = self
+                    .previous
+                    .is_some_and(|(old, _)| old.groups.contains(&scoped));
+                let installed = self.previous.is_some_and(|(old, _)| {
+                    old.groups
+                        .iter()
+                        .any(|g| g == name && g != &old.application)
+                }) && name
+                    .strip_prefix(&self.host.prefix)
+                    .is_some_and(|s| s.starts_with('.'));
+                let target = if !was_scoped && (explicit(self.host, GROUPS, name) || installed) {
+                    name.to_owned()
+                } else {
+                    scoped
+                };
+                if profile.prefix != self.host.prefix
+                    || !allowed(self.host, &target)
+                    || !allowed(profile, &target)
+                {
+                    if child && let Some((old, false)) = self.previous {
+                        ensure!(
+                            !old.groups.contains(&target),
+                            "The extension profile no longer permits a shared Keychain group. Update stopped before signing."
+                        );
+                    }
+                    continue;
+                }
+                target
+            } else if explicit(profile, GROUPS, name) {
+                name.to_owned()
+            } else if source.get(APP_ID).and_then(Value::as_string) == Some(name) {
+                own.clone()
+            } else {
+                continue;
+            };
+            let value = Value::String(target.clone());
+            if allowed(profile, &target) && !groups.contains(&value) {
+                groups.push(value);
+            }
+        }
+        if allowed(profile, &own) && !groups.contains(&private) {
+            groups.push(private.clone());
+        }
+        if keep_private && !groups.is_empty() && groups.first() != Some(&private) {
+            bail!(
+                "The profile would change the default login group. Update stopped before signing."
+            );
+        }
+        if !groups.is_empty() {
+            claims.insert(GROUPS.into(), Value::Array(groups));
+        }
+        if !containers.is_empty() {
+            claims.insert(CONTAINERS.into(), Value::Array(containers));
+        }
+        Ok(())
+    }
+}
+
 impl Profile {
     fn matches(&self, id: &str) -> bool {
         self.grants
@@ -190,15 +501,34 @@ impl Profile {
     }
     fn entitlements(&self, id: &str, mut requested: Dictionary) -> Result<Dictionary> {
         let target = format!("{}.{id}", self.prefix);
-        let old = requested.insert(APP_ID.into(), target.clone().into());
+        let original = requested.insert(APP_ID.into(), target.clone().into());
         requested.insert(TEAM.into(), self.summary.team.clone().into());
-        if let Some(Value::Array(groups)) = requested.get_mut(GROUPS) {
-            for group in groups {
+        if let Some(value) = requested.get_mut(GROUPS) {
+            for group in value
+                .as_array_mut()
+                .context("Malformed Keychain access groups")?
+            {
+                let name = group
+                    .as_string()
+                    .context("Malformed Keychain access group")?;
+                if original.as_ref() == Some(group) {
+                    *group = target.clone().into();
+                } else {
+                    ensure!(
+                        explicit(self, GROUPS, name),
+                        "Shared Keychain group requires an explicit profile grant"
+                    );
+                }
+            }
+        }
+        if requested.contains_key(CONTAINERS) {
+            for container in list(&requested, CONTAINERS)? {
                 ensure!(
-                    old.as_ref() == Some(group) && group.as_string().is_some(),
-                    "Shared Keychain groups require a separately reviewed build"
+                    container
+                        .as_string()
+                        .is_some_and(|name| explicit(self, CONTAINERS, name)),
+                    "App Group requires an explicit profile grant"
                 );
-                *group = target.clone().into();
             }
         }
         for (key, value) in &requested {
@@ -311,7 +641,14 @@ fn inventory(
             inventory(root, &path, code, extensions)?;
         }
         match path.extension().and_then(|v| v.to_str()) {
-            Some("appex") if kind.is_dir() && dir == root.join("PlugIns") => extensions.push(path),
+            Some("appex")
+                if kind.is_dir()
+                    && crate::EXTENSION_DIRS
+                        .iter()
+                        .any(|name| dir == root.join(name)) =>
+            {
+                extensions.push(path)
+            }
             Some("appex" | "app" | "xpc") => {
                 bail!("Unsupported nested component {:?}", path.file_name())
             }
@@ -343,15 +680,22 @@ fn bundle_id(path: &Path) -> Result<String> {
     Ok(id.into())
 }
 
+#[derive(Clone, Copy)]
+pub struct Signing<'a> {
+    pub separate: bool,
+    pub personal_team: Option<&'a str>,
+    pub(crate) previous: Option<(&'a Storage, bool)>,
+}
+
 /// Check supplied credentials and entitlements without changing staged files.
 pub fn preview(
     app: &Path,
     identity: &str,
     profiles: &[PathBuf],
     device: Option<&str>,
-    separate: bool,
+    policy: Signing<'_>,
 ) -> Result<Summary> {
-    run(&Mac, app, identity, profiles, device, separate, false)
+    run(&Mac, app, identity, profiles, device, policy, false)
 }
 
 /// Sign only a private, disposable working copy. Discard it on any failure.
@@ -360,9 +704,9 @@ pub fn sign(
     identity: &str,
     profiles: &[PathBuf],
     device: Option<&str>,
-    separate: bool,
+    policy: Signing<'_>,
 ) -> Result<Summary> {
-    run(&Mac, app, identity, profiles, device, separate, true)
+    run(&Mac, app, identity, profiles, device, policy, true)
 }
 
 fn run(
@@ -371,7 +715,7 @@ fn run(
     identity: &str,
     paths: &[PathBuf],
     device: Option<&str>,
-    separate: bool,
+    policy: Signing<'_>,
     execute: bool,
 ) -> Result<Summary> {
     ensure!(
@@ -384,7 +728,11 @@ fn run(
     let mut extensions = Vec::new();
     inventory(&root, &root, &mut code, &mut extensions)?;
     extensions.sort();
-    let expected = if separate { 1 + extensions.len() } else { 1 };
+    let expected = if policy.separate {
+        1 + extensions.len()
+    } else {
+        1
+    };
     ensure!(
         paths.len() == expected,
         "Expected {expected} development profile(s), main first"
@@ -408,11 +756,45 @@ fn run(
         );
         summary.expires = summary.expires.min(p.summary.expires);
     }
+    if let Some(team) = policy.personal_team {
+        ensure!(
+            team == summary.team,
+            "Personal copy profile belongs to another team"
+        );
+    }
     let main_id = bundle_id(&root)?;
     let mut seen = BTreeSet::new();
     let mut used = BTreeSet::new();
     let mut jobs = Vec::new();
-    for path in extensions.iter().chain([&root]) {
+    let sources = extensions
+        .iter()
+        .chain([&root])
+        .map(|path| {
+            let mut source = tools
+                .claims(path)
+                .with_context(|| format!("Inspect {:?}", path.file_name()))?;
+            if policy.personal_team.is_some() {
+                source.retain(|key, _| matches!(key.as_str(), APP_ID | GROUPS | CONTAINERS));
+            }
+            for key in [GROUPS, CONTAINERS] {
+                if let Some(groups) = source.get(key).and_then(Value::as_array) {
+                    ensure!(groups.len() <= 512, "Too many shared storage groups");
+                }
+            }
+            Ok(source)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let sharing = Sharing {
+        host: &profiles[0],
+        main_id: &main_id,
+        source: &sources[extensions.len()],
+        children: sources[..extensions.len()]
+            .iter()
+            .flat_map(|claims| requested_groups(claims, GROUPS))
+            .collect(),
+        previous: policy.previous,
+    };
+    for (path, source) in extensions.iter().chain([&root]).zip(&sources) {
         let id = bundle_id(path)?;
         ensure!(seen.insert(id.clone()), "Duplicate signing identifier {id}");
         if path != &root {
@@ -421,7 +803,7 @@ fn run(
                 "Extension {id} must be a child of {main_id}"
             );
         }
-        let profile = if path == &root || !separate {
+        let profile = if path == &root || !policy.separate {
             &profiles[0]
         } else {
             let mut candidates = profiles
@@ -438,16 +820,33 @@ fn run(
             );
             p
         };
+        // In single-profile personal copies, retain the unique child bundle
+        // IDs but use only the application identity granted to the host.
+        let signing_id = if policy.personal_team.is_some() && !policy.separate {
+            &main_id
+        } else {
+            &id
+        };
         ensure!(
-            profile.matches(&id),
+            profile.matches(signing_id),
             "Profile does not cover {id}. Supply a matching profile or select separate profiles for extensions"
         );
-        let claims = tools
-            .claims(path)
-            .with_context(|| format!("Inspect {id}"))?;
-        let claims = profile
-            .entitlements(&id, claims)
-            .with_context(|| format!("Check {id}"))?;
+        let mut claims = if policy.personal_team.is_some() {
+            let mut adapted = profile.entitlements(signing_id, Dictionary::new())?;
+            sharing
+                .apply(profile, source, &mut adapted, path != &root)
+                .with_context(|| format!("Check shared storage for {id}"))?;
+            adapted
+        } else {
+            profile
+                .entitlements(signing_id, source.clone())
+                .with_context(|| format!("Check {id}"))?
+        };
+        if path == &root
+            && let Some((previous, allow_reset)) = policy.previous
+        {
+            previous.retain(profile, &mut claims, allow_reset)?;
+        }
         jobs.push((path, profile, claims));
     }
     if execute {
@@ -507,6 +906,10 @@ mod tests {
                 APP_ID.into(),
                 format!("{team}.{}", std::str::from_utf8(bytes)?).into(),
             );
+            g.insert(
+                GROUPS.into(),
+                Value::Array(vec![format!("{team}.*").into()]),
+            );
             g.insert("get-task-allow".into(), true.into());
             d.insert("Entitlements".into(), g.into());
             d.insert(
@@ -547,6 +950,320 @@ mod tests {
         }
     }
     #[test]
+    fn shared_storage_survives_refresh_and_stays_scoped() -> Result<()> {
+        let fake = Fake::default();
+        let profile = |id: &[u8]| validate(vec![], fake.decode(id)?, ID, Some("phone"), 0);
+        let mut host = profile(b"org.example")?;
+        let mut ext = profile(b"org.example.widget")?;
+        for p in [&mut host, &mut ext] {
+            p.grants.insert(
+                CONTAINERS.into(),
+                Value::Array(vec![
+                    "group.example".into(),
+                    "group.unrequested".into(),
+                    "*".into(),
+                ]),
+            );
+        }
+        let mut source = Dictionary::new();
+        source.insert(
+            GROUPS.into(),
+            Value::Array(vec![
+                "OLD.session".into(),
+                "TEAM123456.other".into(),
+                "*".into(),
+            ]),
+        );
+        source.insert(
+            CONTAINERS.into(),
+            Value::Array(vec!["group.example".into(), "group.other".into()]),
+        );
+        let plan = Sharing {
+            host: &host,
+            main_id: "org.example",
+            source: &source,
+            children: BTreeSet::from(["OLD.session"]),
+            previous: None,
+        };
+        let mut claims = host.entitlements("org.example", Dictionary::new())?;
+        plan.apply(&host, &source, &mut claims, false)?;
+        let shared = shared_keychain(&host, "org.example", "OLD.session")?;
+        assert_ne!(shared, shared_keychain(&host, "org.other", "OLD.session")?);
+        assert_eq!(
+            list(&claims, GROUPS)?,
+            &[
+                Value::String(shared.clone()),
+                "TEAM123456.org.example".into()
+            ]
+        );
+        assert_eq!(
+            list(&claims, CONTAINERS)?,
+            &[Value::String("group.example".into())]
+        );
+        let mut widget = source.clone();
+        widget.insert(GROUPS.into(), Value::Array(vec!["OLD.session".into()]));
+        let sign_widget = |plan: &Sharing, p: &Profile| -> Result<Dictionary> {
+            let mut out = p.entitlements("org.example.widget", Dictionary::new())?;
+            plan.apply(p, &widget, &mut out, true)?;
+            Ok(out)
+        };
+        let child = sign_widget(&plan, &ext)?;
+        assert_eq!(list(&child, GROUPS)?[0].as_string(), Some(shared.as_str()));
+        assert_eq!(child.get(CONTAINERS), claims.get(CONTAINERS));
+        let old: Storage = plist::from_value(&Value::Dictionary(claims.clone()))?;
+        let refresh = Sharing {
+            previous: Some((&old, false)),
+            ..plan
+        };
+        let mut updated = host.entitlements("org.example", Dictionary::new())?;
+        refresh.apply(&host, &source, &mut updated, false)?;
+        old.retain(&host, &mut updated, false)?;
+        assert_eq!(updated, claims);
+        assert_eq!(sign_widget(&refresh, &ext)?, child);
+        ext.grants.remove(GROUPS);
+        assert!(sign_widget(&refresh, &ext).is_err());
+        ext.grants
+            .insert(GROUPS.into(), host.grants[GROUPS].clone());
+        ext.grants.remove(CONTAINERS);
+        assert!(sign_widget(&refresh, &ext).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn team_container_requires_the_host_request_and_both_profile_grants() -> Result<()> {
+        let fake = Fake::default();
+        let id = "org.example.TEAM123456";
+        let mapped = "group.org.example.TEAM123456";
+        let mut host = validate(vec![], fake.decode(id.as_bytes())?, ID, Some("phone"), 0)?;
+        let mut ext = validate(
+            vec![],
+            fake.decode(b"org.example.TEAM123456.share")?,
+            ID,
+            Some("phone"),
+            0,
+        )?;
+        let mut source = Dictionary::new();
+        source.insert(
+            CONTAINERS.into(),
+            Value::Array(vec!["group.org.example".into(), "group.other".into()]),
+        );
+        host.grants.insert(
+            CONTAINERS.into(),
+            Value::Array(vec![mapped.into(), "group.other.TEAM123456".into()]),
+        );
+        ext.grants
+            .insert(CONTAINERS.into(), host.grants[CONTAINERS].clone());
+        let plan = Sharing {
+            host: &host,
+            main_id: id,
+            source: &source,
+            children: BTreeSet::new(),
+            previous: None,
+        };
+        let mut claims = host.entitlements(id, Dictionary::new())?;
+        plan.apply(&host, &source, &mut claims, false)?;
+        assert_eq!(list(&claims, CONTAINERS)?, &[Value::String(mapped.into())]);
+        let old: Storage = plist::from_value(&Value::Dictionary(claims))?;
+        let sign = |plan: &Sharing, p: &Profile, input: &Dictionary| -> Result<Dictionary> {
+            let mut out = p.entitlements("org.example.TEAM123456.share", Dictionary::new())?;
+            plan.apply(p, input, &mut out, true)?;
+            Ok(out)
+        };
+        assert_eq!(
+            list(&sign(&plan, &ext, &source)?, CONTAINERS)?,
+            &[Value::String(mapped.into())]
+        );
+        let empty = Dictionary::new();
+        assert!(!sign(&plan, &ext, &empty)?.contains_key(CONTAINERS));
+        assert!(
+            !sign(
+                &Sharing {
+                    source: &empty,
+                    children: BTreeSet::new(),
+                    ..plan
+                },
+                &ext,
+                &source
+            )?
+            .contains_key(CONTAINERS)
+        );
+        assert!(
+            !sign(
+                &Sharing {
+                    main_id: "org.example",
+                    children: BTreeSet::new(),
+                    ..plan
+                },
+                &ext,
+                &source
+            )?
+            .contains_key(CONTAINERS)
+        );
+        ext.grants
+            .insert(CONTAINERS.into(), Value::Array(vec!["*".into()]));
+        assert!(!sign(&plan, &ext, &source)?.contains_key(CONTAINERS));
+        assert!(
+            sign(
+                &Sharing {
+                    previous: Some((&old, false)),
+                    children: BTreeSet::new(),
+                    ..plan
+                },
+                &ext,
+                &source
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn private_defaults_survive_new_sharing_on_update() -> Result<()> {
+        let fake = Fake::default();
+        let p = validate(vec![], fake.decode(b"org.example")?, ID, Some("phone"), 0)?;
+        let mut source = Dictionary::new();
+        source.insert(GROUPS.into(), Value::Array(vec!["OLD.session".into()]));
+        let mut old = Storage {
+            application: "TEAM123456.org.example".into(),
+            team: p.summary.team.clone(),
+            groups: vec![],
+            containers: vec![],
+        };
+        for explicit in [false, true] {
+            if explicit {
+                old.groups.push(old.application.clone());
+            }
+            let plan = Sharing {
+                host: &p,
+                main_id: "org.example",
+                source: &source,
+                children: BTreeSet::from(["OLD.session"]),
+                previous: Some((&old, false)),
+            };
+            for child in [false, true] {
+                let mut claims = p.entitlements("org.example", Dictionary::new())?;
+                plan.apply(&p, &source, &mut claims, child)?;
+                if !child {
+                    old.retain(&p, &mut claims, false)?;
+                }
+                assert_eq!(
+                    list(&claims, GROUPS)?[0].as_string(),
+                    Some(old.application.as_str())
+                );
+                assert_eq!(list(&claims, GROUPS)?.len(), 2);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn same_app_keeps_ordered_keychain_and_container_grants() -> Result<()> {
+        let fake = Fake::default();
+        let mut p = validate(vec![], fake.decode(b"org.example")?, ID, Some("phone"), 0)?;
+        let mut claims = p.entitlements("org.example", Dictionary::new())?;
+        let installed = Storage {
+            application: text(&claims, APP_ID)?.to_owned(),
+            team: p.summary.team.clone(),
+            groups: vec!["TEAM123456.shared".into(), "TEAM123456.org.example".into()],
+            containers: vec!["group.org.example".into()],
+        };
+        assert!(installed.has_shared_storage());
+        assert!(installed.check_owner("OTHER12345", "org.example").is_err());
+        assert!(installed.check_owner("TEAM123456", "other").is_err());
+        assert!(installed.retain(&p, &mut claims, false).is_err());
+        p.grants.insert(
+            CONTAINERS.into(),
+            Value::Array(vec!["group.org.example".into()]),
+        );
+        installed.retain(&p, &mut claims, false)?;
+        assert_eq!(
+            list(&claims, GROUPS)?[0].as_string(),
+            Some("TEAM123456.shared")
+        );
+        assert_eq!(list(&claims, GROUPS)?.len(), 2);
+        assert_eq!(
+            list(&claims, CONTAINERS)?[0].as_string(),
+            Some("group.org.example")
+        );
+        claims.insert(APP_ID.into(), "OTHER12345.org.example".into());
+        assert!(installed.retain(&p, &mut claims, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn implicit_private_access_survives_but_wildcard_claims_never_transfer() -> Result<()> {
+        let fake = Fake::default();
+        let p = validate(vec![], fake.decode(b"org.example")?, ID, Some("phone"), 0)?;
+        let mut claims = p.entitlements("org.example", Dictionary::new())?;
+        let mut old = Storage {
+            application: text(&claims, APP_ID)?.to_owned(),
+            team: p.summary.team.clone(),
+            groups: vec![],
+            containers: vec![],
+        };
+        old.retain(&p, &mut claims, false)?;
+        assert!(!old.has_shared_storage());
+        for name in ["TEAM123456.*", "OTHER12345.shared"] {
+            old.groups = vec![name.into()];
+            assert!(old.retain(&p, &mut claims, false).is_err());
+            old.retain(&p, &mut claims, true)?;
+            assert!(!claims.contains_key(GROUPS));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn account_precheck_rejects_shared_groups_but_accepts_the_app_group() {
+        let mut claims = Dictionary::new();
+        claims.insert(APP_ID.into(), "TEAM.org.example.app".into());
+        claims.insert(
+            GROUPS.into(),
+            Value::Array(vec!["TEAM.org.example.app".into()]),
+        );
+        assert!(check_keychain_groups(&claims).is_ok());
+        claims.insert(
+            GROUPS.into(),
+            Value::Array(vec!["TEAM.org.example.shared".into()]),
+        );
+        assert!(check_keychain_groups(&claims).is_err());
+        claims.insert(GROUPS.into(), "invalid".into());
+        assert!(check_keychain_groups(&claims).is_err());
+    }
+
+    #[test]
+    fn strict_signing_requires_explicit_shared_grants() -> Result<()> {
+        let fake = Fake::default();
+        let mut p = validate(vec![], fake.decode(b"org.example")?, ID, Some("phone"), 0)?;
+        let mut request = Dictionary::new();
+        request.insert(
+            GROUPS.into(),
+            Value::Array(vec!["TEAM123456.shared".into()]),
+        );
+        assert!(p.entitlements("org.example", request.clone()).is_err());
+        p.grants.insert(GROUPS.into(), request[GROUPS].clone());
+        request.insert(
+            CONTAINERS.into(),
+            Value::Array(vec!["group.example".into()]),
+        );
+        p.grants
+            .insert(CONTAINERS.into(), Value::Array(vec!["*".into()]));
+        assert!(p.entitlements("org.example", request.clone()).is_err());
+        p.grants
+            .insert(CONTAINERS.into(), request[CONTAINERS].clone());
+        let mut claims = p.entitlements("org.example", request.clone())?;
+        assert_eq!(claims[GROUPS], request[GROUPS]);
+        assert_eq!(claims[CONTAINERS], request[CONTAINERS]);
+        let old = Storage {
+            application: "TEAM123456.org.example".into(),
+            team: p.summary.team.clone(),
+            groups: vec![],
+            containers: vec![],
+        };
+        assert!(old.retain(&p, &mut claims, false).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn rejects_stale_credentials_and_ungranted_capabilities() -> Result<()> {
         let fake = Fake::default();
         let check = |id: &str, device: &str, now: i64| {
@@ -573,7 +1290,7 @@ mod tests {
         for (name, id) in [
             ("", "org.example"),
             ("PlugIns/Widget.appex", "org.example.widget"),
-            ("PlugIns/Share.appex", "org.example.share"),
+            ("Extensions/Share.appex", "org.example.share"),
         ] {
             let dir = app.join(name);
             fs::create_dir_all(&dir)?;
@@ -596,12 +1313,50 @@ mod tests {
             fs::write(f, f.file_name().unwrap().as_encoded_bytes())?
         }
         let attempt = |profiles: &[PathBuf], separate: bool, execute: bool| {
-            run(&fake, &app, ID, profiles, Some("phone"), separate, execute)
+            run(
+                &fake,
+                &app,
+                ID,
+                profiles,
+                Some("phone"),
+                Signing {
+                    separate,
+                    personal_team: None,
+                    previous: None,
+                },
+                execute,
+            )
         };
         assert!(attempt(&files[..1], false, true).is_err());
         assert_eq!(attempt(&files[3..], false, false)?.expires, EXPIRY);
         assert!(!app.join("embedded.mobileprovision").exists());
         assert!(fake.0.borrow().is_empty());
+        let shared = |profiles: &[PathBuf], team: &str| {
+            run(
+                &fake,
+                &app,
+                ID,
+                profiles,
+                Some("phone"),
+                Signing {
+                    separate: false,
+                    personal_team: Some(team),
+                    previous: None,
+                },
+                true,
+            )
+        };
+        assert!(shared(&files[..1], "OTHER12345").is_err());
+        assert!(shared(&files[1..2], "TEAM123456").is_err());
+        assert!(shared(&files[..3], "TEAM123456").is_err());
+        shared(&files[..1], "TEAM123456")?;
+        for child in ["PlugIns/Widget.appex", "Extensions/Share.appex"] {
+            assert_eq!(
+                fs::read(app.join(child).join("embedded.mobileprovision"))?,
+                b"org.example"
+            );
+        }
+        fake.0.borrow_mut().clear();
         assert_eq!(attempt(&files[..3], true, true)?.team, "TEAM123456");
         assert_eq!(
             *fake.0.borrow(),
@@ -611,6 +1366,203 @@ mod tests {
                 "Widget.appex",
                 "A.app"
             ]
+        );
+        Ok(())
+    }
+    // Opt-in macOS diagnostic. Only ad hoc sign a disposable copy. The mock
+    // profile is intentionally unusable for installation. No account access.
+    #[test]
+    #[ignore = "requires a local unencrypted IPA and macOS codesign"]
+    fn check_local_personal_copy() -> Result<()> {
+        struct AdHoc;
+        impl Tools for AdHoc {
+            fn check_identity(&self, _: &str) -> Result<()> {
+                Ok(())
+            }
+            fn decode(&self, bytes: &[u8]) -> Result<Dictionary> {
+                let mut data = Fake::default().decode(bytes)?;
+                if std::env::var_os("IPALY_TEST_SHARING").is_some() {
+                    data.get_mut("Entitlements")
+                        .unwrap()
+                        .as_dictionary_mut()
+                        .unwrap()
+                        .insert(
+                            CONTAINERS.into(),
+                            Value::Array(vec!["group.org.example".into()]),
+                        );
+                }
+                if std::env::var_os("IPALY_TEST_TEAM_GROUP").is_some() {
+                    let group = format!("group.{}", std::str::from_utf8(bytes)?);
+                    data.get_mut("Entitlements")
+                        .unwrap()
+                        .as_dictionary_mut()
+                        .unwrap()
+                        .insert(CONTAINERS.into(), Value::Array(vec![group.into()]));
+                }
+                Ok(data)
+            }
+            fn claims(&self, path: &Path) -> Result<Dictionary> {
+                Mac.claims(path)
+            }
+            fn seal(&self, paths: &[PathBuf], _: &str, claims: Option<&Dictionary>) -> Result<()> {
+                Mac.seal(paths, "-", claims)
+            }
+        }
+        let source = PathBuf::from(
+            std::env::var_os("IPALY_TEST_ARCHIVE").context("Choose a local test fixture")?,
+        );
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let copy = root.join("input.ipa");
+        crate::workflow::snapshot(&source, &copy, 4 << 30)?;
+        let mut inv = crate::package::unpack(&copy, root, false)?;
+        let mut removed = inv
+            .extensions
+            .iter()
+            .map(|b| b.path.clone())
+            .collect::<Vec<_>>();
+        let keep = std::env::var_os("IPALY_TEST_KEEP").is_some();
+        if keep {
+            ensure!(!removed.is_empty());
+            removed.clear();
+        }
+        crate::package::omit(root, &mut inv, false, &removed)?;
+        let selected: Vec<PathBuf> = std::env::var_os("IPALY_TEST_LIBRARY")
+            .map(PathBuf::from)
+            .into_iter()
+            .collect();
+        let (libraries, _) = crate::workflow::snapshot_libraries(root, &selected)?;
+        crate::package::validate(root, &inv, false, &libraries)?;
+        let team = "TEAM123456";
+        ensure!(
+            needs_personal_copy(root, &inv, team, true)? || !libraries.is_empty(),
+            "Choose a foreign-team app"
+        );
+        let original = crate::account::ids(&inv, true)?;
+        let matching = std::env::var_os("IPALY_TEST_MATCH").is_some();
+        if matching {
+            crate::package::personal_copy(root, &mut inv, team)?;
+        }
+        assert_eq!(crate::account::ids(&inv, false)?.len(), 1);
+        let app = root.join(&inv.app.path);
+        let new_id = bundle_id(&app)?;
+        let profile = root.join("test.mobileprovision");
+        fs::write(&profile, &new_id)?;
+        let policy = Signing {
+            separate: false,
+            personal_team: Some(team),
+            previous: None,
+        };
+        run(&AdHoc, &app, ID, &[profile], Some("phone"), policy, true)?;
+        let claims = Mac.claims(&app)?;
+        if !matching {
+            assert_eq!(new_id, original[0]);
+            for (ext, id) in inv.extensions.iter().zip(&original[1..]) {
+                assert_eq!(&bundle_id(&root.join(&ext.path))?, id);
+            }
+        }
+        let installed: Storage = plist::from_value(&Value::Dictionary(claims.clone()))?;
+        let refreshed = Signing {
+            previous: Some((&installed, false)),
+            ..policy
+        };
+        run(
+            &AdHoc,
+            &app,
+            ID,
+            &[root.join("test.mobileprovision")],
+            Some("phone"),
+            refreshed,
+            true,
+        )?;
+        assert_eq!(claims, Mac.claims(&app)?);
+        assert_eq!(text(&claims, APP_ID)?, format!("{team}.{new_id}"));
+        assert!(list(&claims, GROUPS)?.contains(&Value::String(format!("{team}.{new_id}"))));
+        for ext in &inv.extensions {
+            let path = root.join(&ext.path);
+            assert!(bundle_id(&path)?.starts_with(&format!("{new_id}.")));
+            let child = Mac.claims(&path)?;
+            assert_eq!(text(&child, APP_ID)?, text(&claims, APP_ID)?);
+            assert_eq!(text(&child, TEAM)?, team);
+            if std::env::var_os("IPALY_TEST_SHARING").is_some() {
+                assert_eq!(
+                    list(&child, CONTAINERS)?,
+                    &[Value::String("group.org.example".into())]
+                );
+                assert!(
+                    list(&child, GROUPS)?[0]
+                        .as_string()
+                        .is_some_and(|group| group.starts_with("TEAM123456.shared."))
+                );
+                assert_eq!(child, claims);
+            }
+            assert!(list(&child, GROUPS)?.contains(&Value::String(format!("{team}.{new_id}"))));
+            assert_eq!(
+                fs::read(path.join("embedded.mobileprovision"))?,
+                new_id.as_bytes()
+            );
+        }
+        if std::env::var_os("IPALY_TEST_TEAM_GROUP").is_some() {
+            assert_eq!(
+                list(&claims, CONTAINERS)?,
+                &[Value::String(format!("group.{new_id}"))]
+            );
+            let mut found = false;
+            for ext in &inv.extensions {
+                let path = root.join(&ext.path);
+                let info: Dictionary = plist::from_file(path.join("Info.plist"))?;
+                if info
+                    .get("NSExtension")
+                    .and_then(Value::as_dictionary)
+                    .and_then(|d| d.get("NSExtensionPointIdentifier"))
+                    .and_then(Value::as_string)
+                    == Some("com.apple.share-services")
+                {
+                    let child = Mac.claims(&path)?;
+                    assert_eq!(list(&child, CONTAINERS)?, list(&claims, CONTAINERS)?);
+                    found = true;
+                }
+            }
+            ensure!(found, "Expected a Share extension");
+            println!("Host and Share have the same team-scoped App Group");
+        }
+        for library in &libraries {
+            let image = crate::macho::read(library, 6)?;
+            let id = image.id.context("Missing install name")?;
+            let name = id.strip_prefix("@rpath/").context("Missing library name")?;
+            let out = root.join("output.ipa");
+            crate::package::pack(root, &out)?;
+            let unpacked = tempfile::tempdir()?;
+            let packaged = crate::package::unpack(&out, unpacked.path(), false)?;
+            let path = unpacked.path().join(packaged.app.path);
+            let info: Dictionary = plist::from_file(path.join("Info.plist"))?;
+            let executable = path.join(text(&info, "CFBundleExecutable")?);
+            let linked = crate::macho::read(&executable, 2)?;
+            let direct = format!("@executable_path/Frameworks/{name}");
+            assert_eq!(
+                linked
+                    .dependencies
+                    .iter()
+                    .filter(|d| *d == &direct || *d == &id)
+                    .count(),
+                1
+            );
+            let embedded = path.join("Frameworks").join(name);
+            ensure!(
+                Command::new(CODESIGN)
+                    .args(["--verify", "--deep", "--strict"])
+                    .arg(&path)
+                    .arg(embedded)
+                    .output()?
+                    .status
+                    .success(),
+                "Repacked signatures failed"
+            );
+            println!("Verified a single link and embedded signature after repacking");
+        }
+        println!(
+            "Verified {} extensions with one profile",
+            inv.extensions.len()
         );
         Ok(())
     }

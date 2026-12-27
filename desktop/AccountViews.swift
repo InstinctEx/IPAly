@@ -161,11 +161,6 @@ struct AccountPanel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if model.requiresExtensionDecision {
-                Label("An exact main profile can’t cover retained extensions. Remove all extensions, choose Separate profiles to review extra IDs, or use a compatible local wildcard profile.", systemImage: "exclamationmark.triangle")
-                    .fixedSize(horizontal: false, vertical: true)
-                    .font(.callout)
-            }
             if let email = model.account?.email {
                 HStack {
                     Text(email).lineLimit(1).truncationMode(.middle)
@@ -209,17 +204,46 @@ struct AccountPanel: View {
 struct RegistrationSheet: View {
     @ObservedObject var model: Workbench
     let request: ProvisionRequest
+    @LocalState private var allowLoginReset = false
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Review Apple Account changes").font(.title2.bold())
+            let updating = request.plan.installed_build != nil
+            let title = model.inventory?.inventory.app.title ?? "app"
+            Text(updating ? "Update \(title)?" : request.plan.changesAccount ? "Review Apple Account changes" : "Review \(title)").font(.title2.bold()).lineLimit(2)
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     LabeledContent("Account", value: model.account?.email ?? "")
                     LabeledContent("Team", value: request.teamID)
                     LabeledContent("Device", value: model.destinationLabel)
-                    LabeledContent("Extensions", value: model.policy.rawValue)
-                    ForEach(model.removed.sorted(), id: \.self) { Text("Remove \($0)") }
-                    LabeledContent("Custom libraries", value: model.libraries.isEmpty ? "None" : model.libraries.map(\.lastPathComponent).joined(separator: ", "))
+                    if request.plan.other_copy {
+                        Label("Separate installation", systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                        Text("The installed copy uses a team suffix. The original bundle ID cannot update it or access its private logins. Cancel and choose Match installed team suffix in Settings to update that copy.").fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let build = request.plan.installed_build {
+                        LabeledContent("Installed build", value: build)
+                        LabeledContent("Selected build", value: model.inventory?.inventory.app.info.build ?? "Unknown")
+                        Text("IPAly updates in place and checks login storage before signing. The app can still expire sessions.").fixedSize(horizontal: false, vertical: true)
+                        if request.plan.storage_warning {
+                            Text("This app uses shared storage. If your profile can’t preserve it, the update will stop.").foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                            Toggle("Allow this update even if it may sign me out", isOn: $allowLoginReset)
+                        }
+                    }
+                    if request.plan.personal {
+                        Label("Team signing", systemImage: "signature").font(.headline)
+                        Text("IPAly keeps authorized App Groups and matches shared Keychain requests across the app and its extensions. Features that require the publisher’s permissions may be unavailable.")
+                            .foregroundStyle(.secondary)
+                    }
+                    if model.sharesProfile {
+                        Text("One profile covers the signing request. iOS may reject the install or disable extensions. IPAly won’t register extra IDs automatically.").foregroundStyle(.secondary)
+                    }
+                    LabeledContent("Extensions kept", value: "\(model.kept.count) of \(model.extensions.count)")
+                    ForEach(model.extensions.filter { model.removed.contains($0.path) }, id: \.path) { Text("Remove \($0.title)") }
+                    if !request.plan.library_actions.isEmpty {
+                        Text("Custom libraries").font(.headline)
+                        ForEach(request.plan.library_actions, id: \.self) { action in
+                            Text(action).fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
                     Divider()
                     LabeledContent("New App IDs", value: String(request.plan.new_ids.count)).font(.headline)
                     LabeledContent("Available registrations", value: request.plan.available.flatMap { $0 >= 0 ? String($0) : nil } ?? "Unknown")
@@ -229,10 +253,12 @@ struct RegistrationSheet: View {
                     ForEach(request.plan.ids, id: \.self) { identifier in
                         LabeledContent(request.plan.new_ids.contains(identifier) ? "Register" : "Reuse", value: identifier)
                     }
-                    LabeledContent("Register device", value: request.plan.register_device ? "Yes" : "No")
+                    LabeledContent("Apple device list", value: request.plan.register_device ? "Registration required" : "Already registered")
+                    if request.plan.register_device {
+                        Text("Apple didn’t list this device for the selected team. Approval registers it with Apple.").foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
                     LabeledContent("Create certificate", value: request.plan.create_certificate ? "Yes" : "No")
-                    Text("These changes stay on your Apple Account even if signing fails.")
-                        .foregroundStyle(.secondary)
+                    if request.plan.changesAccount { Text("Account changes remain even if signing fails.").foregroundStyle(.secondary) }
                 }.textSelection(.enabled)
             }
             HStack {
@@ -242,7 +268,7 @@ struct RegistrationSheet: View {
                     Text(model.activity)
                 } else {
                     Button("Cancel") { model.registration = nil }.keyboardShortcut(.cancelAction)
-                    Button(request.action == .export ? "Approve & Export…" : "Approve & Sideload") { model.approve(request) }
+                    Button(updating ? (request.plan.changesAccount ? "Approve & Update" : "Update") : request.action == .export ? "Approve & Export…" : "Approve & Install") { model.approve(request, allowLoginReset: allowLoginReset) }
                         .buttonStyle(.borderedProminent).disabled(request.plan.insufficientCapacity)
                 }
             }

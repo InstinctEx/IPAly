@@ -21,6 +21,10 @@ trait Tools {
     fn run(&self, tool: &str, args: &[&str], seconds: u64) -> Result<String>;
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Unlock your iPhone and tap Trust to continue")]
+struct TrustPending;
+
 struct Homebrew;
 
 impl Tools for Homebrew {
@@ -31,11 +35,16 @@ impl Tools for Homebrew {
             .find(|path| path.is_file())
             .context("Run brew install libimobiledevice ideviceinstaller, then retry")?;
         // Never log arbitrary device output. Clear overrides such as USBMUXD_SOCKET_ADDRESS.
+        let pairing = tool == "idevicepair" && args.last() == Some(&"pair");
         let mut child = Command::new(path)
             .args(args)
             .env_clear()
             .stdin(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(if pairing {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .spawn()
             .with_context(|| format!("Cannot start {tool}. Check your Homebrew installation"))?;
@@ -46,6 +55,13 @@ impl Tools for Homebrew {
             stdout.take(LIMIT + 1).read_to_string(&mut buf)?;
             ensure!(buf.len() <= LIMIT as usize, "USB response too large");
             Ok::<_, anyhow::Error>(buf)
+        });
+        let errors = child.stderr.take().map(|stream| {
+            thread::spawn(move || {
+                let mut bytes = vec![];
+                let _ = stream.take(8192).read_to_end(&mut bytes);
+                String::from_utf8_lossy(&bytes).contains("Please accept the trust dialog")
+            })
         });
         let start = Instant::now();
         let status = loop {
@@ -64,6 +80,13 @@ impl Tools for Homebrew {
         let response = output
             .join()
             .map_err(|_| anyhow::anyhow!("Cannot read USB output"))??;
+        let pending = errors.is_some_and(|reader| reader.join().unwrap_or(false));
+        if pairing
+            && !status.success()
+            && (pending || response.contains("Please accept the trust dialog"))
+        {
+            return Err(TrustPending.into());
+        }
         ensure!(
             status.success(),
             "{tool} failed. Unlock and reconnect the device"
@@ -118,6 +141,10 @@ fn connected(tools: &dyn Tools, id: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn connected_ids() -> Result<Vec<String>> {
+    ids(&Homebrew)
+}
+
 pub fn devices() -> Result<Vec<Device>> {
     discover(&Homebrew)
 }
@@ -151,9 +178,24 @@ pub fn pair(id: &str) -> Result<()> {
 
 fn pair_with(tools: &dyn Tools, id: &str) -> Result<()> {
     connected(tools, id)?;
-    tools
-        .run("idevicepair", &["-u", id, "pair"], 60)
-        .context("Unlock the phone, tap Trust if prompted, then retry pairing")?;
+    if validate_pair(tools, id).is_ok() {
+        return Ok(());
+    }
+    let started = Instant::now();
+    loop {
+        connected(tools, id)?;
+        match tools.run("idevicepair", &["-u", id, "pair"], 10) {
+            Ok(_) => break,
+            Err(error)
+                if error.is::<TrustPending>() && started.elapsed() < Duration::from_secs(60) =>
+            {
+                thread::sleep(Duration::from_secs(1));
+            }
+            Err(error) => {
+                return Err(error).context("Unlock your iPhone and accept Trust, then start again");
+            }
+        }
+    }
     validate_pair(tools, id)
 }
 
@@ -178,7 +220,13 @@ fn validate_pair(tools: &dyn Tools, id: &str) -> Result<()> {
 }
 
 /// Call with a private, already signed and verified IPA from the signing stage.
-pub(crate) fn install(id: &str, ipa: &Path, update_only: bool, wifi: bool) -> Result<()> {
+pub(crate) fn install(
+    id: &str,
+    ipa: &Path,
+    update_only: bool,
+    wifi: bool,
+    update_from: Option<&str>,
+) -> Result<()> {
     let ipa = ipa.canonicalize()?;
     ensure!(
         ipa.is_file()
@@ -203,8 +251,12 @@ pub(crate) fn install(id: &str, ipa: &Path, update_only: bool, wifi: bool) -> Re
         id,
         ipa.to_str().context("IPA path must be UTF-8")?,
         bundle,
-        update_only,
-        inv.app.info.build.as_deref(),
+        update_only || update_from.is_some(),
+        if update_only {
+            inv.app.info.build.as_deref()
+        } else {
+            update_from
+        },
     )
 }
 
@@ -214,18 +266,23 @@ struct Installed {
     id: String,
     #[serde(rename = "CFBundleVersion")]
     build: Option<String>,
+    #[serde(rename = "SignerIdentity")]
+    signer: Option<String>,
 }
 
-fn transfer(
-    tools: &dyn Tools,
+/// Read only signing metadata for the exact installed host. No Keychain
+/// items, user defaults or app container data are read or persisted.
+pub(crate) fn installed_storage(
     id: &str,
-    path: &str,
     bundle: &str,
-    update_only: bool,
-    expected: Option<&str>,
-) -> Result<()> {
+    wifi: bool,
+) -> Result<crate::sign::Storage> {
+    let tools: &dyn Tools = if wifi && !ids(&Homebrew)?.iter().any(|d| d == id) {
+        &PairedNetwork
+    } else {
+        &Homebrew
+    };
     connected(tools, id)?;
-    validate_pair(tools, id)?;
     let listing = tools
         .run(
             "ideviceinstaller",
@@ -239,7 +296,53 @@ fn transfer(
                 "-a",
                 "CFBundleIdentifier",
                 "-a",
+                "Entitlements",
+            ],
+            30,
+        )
+        .context("Unlock your phone to verify the app’s login storage")?;
+    parse_storage(&listing, bundle)
+}
+
+fn parse_storage(listing: &str, bundle: &str) -> Result<crate::sign::Storage> {
+    #[derive(Deserialize)]
+    struct App {
+        #[serde(rename = "CFBundleIdentifier")]
+        id: String,
+        #[serde(rename = "Entitlements")]
+        storage: crate::sign::Storage,
+    }
+    let mut apps: Vec<App> = plist::from_bytes(listing.as_bytes()).map_err(|_| {
+        anyhow::anyhow!("Cannot verify the installed app’s login storage. Update stopped.")
+    })?;
+    ensure!(
+        apps.len() == 1 && apps[0].id == bundle,
+        "Installed identity changed. Review the app again."
+    );
+    Ok(apps.remove(0).storage)
+}
+
+pub(crate) fn installed_build(id: &str, bundle: &str) -> Result<Option<String>> {
+    lookup(&Homebrew, id, bundle)
+}
+
+fn lookup(tools: &dyn Tools, id: &str, bundle: &str) -> Result<Option<String>> {
+    connected(tools, id)?;
+    validate_pair(tools, id)?;
+    let listing = tools
+        .run(
+            "ideviceinstaller",
+            &[
+                "-u",
+                id,
+                "list",
+                "--xml",
+                "-a",
+                "CFBundleIdentifier",
+                "-a",
                 "CFBundleVersion",
+                "-a",
+                "SignerIdentity",
             ],
             30,
         )
@@ -248,14 +351,56 @@ fn transfer(
         )?;
     let apps: Vec<Installed> =
         plist::from_bytes(listing.as_bytes()).context("Cannot verify installed apps")?;
-    let (verb, complete) = if let Some(installed) = apps.iter().find(|a| a.id == bundle) {
+    let mut matching = apps
+        .into_iter()
+        .filter(|a| a.id.eq_ignore_ascii_case(bundle));
+    let Some(app) = matching.next() else {
+        return Ok(None);
+    };
+    ensure!(
+        app.id == bundle && matching.next().is_none(),
+        "Ambiguous installed app ID. No changes made."
+    );
+    ensure!(
+        app.signer.as_deref().is_some_and(
+            |s| s.starts_with("Apple Development:") || s.starts_with("iPhone Developer:")
+        ),
+        "An app with this ID is already installed without a recognized development signature. It was left unchanged."
+    );
+    let build = app
+        .build
+        .context("Installed build unavailable. Cannot verify update.")?;
+    ensure!(
+        !build.is_empty()
+            && build.len() <= 128
+            && build
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c)),
+        "Invalid installed build"
+    );
+    Ok(Some(build))
+}
+
+fn transfer(
+    tools: &dyn Tools,
+    id: &str,
+    path: &str,
+    bundle: &str,
+    update_only: bool,
+    expected: Option<&str>,
+) -> Result<()> {
+    let actual = lookup(tools, id, bundle)?;
+    let (verb, complete) = if update_only {
         ensure!(
-            !update_only || (expected.is_some() && installed.build.as_deref() == expected),
-            "Installed build changed or is unknown. Review a new install instead"
+            expected.is_some() && actual.as_deref() == expected,
+            "The installed app changed or is missing. Review the update again."
         );
         ("upgrade", "Upgrade: Complete")
     } else {
-        ensure!(!update_only, "Original app is absent. Refresh stopped");
+        ensure!(
+            actual.is_none(),
+            "An app with this ID is already installed. Review the update before continuing."
+        );
         ("install", "Install: Complete")
     };
     connected(tools, id)?;
@@ -277,6 +422,22 @@ mod tests {
     const ID: &str = "01234567-0000000000000000";
     const BUNDLE: &str = "org.example.app";
     const FILE: &str = "/temporary folder/Example.ipa";
+
+    #[test]
+    fn storage_metadata_requires_exact_app_and_signed_owner() -> Result<()> {
+        let data = r#"<plist><array><dict>
+        <key>CFBundleIdentifier</key><string>org.example.app</string>
+        <key>Entitlements</key><dict>
+        <key>application-identifier</key><string>TEST123456.org.example.app</string>
+        <key>com.apple.developer.team-identifier</key><string>TEST123456</string>
+        </dict></dict></array></plist>"#;
+        let old = parse_storage(data, BUNDLE)?;
+        old.check_owner("TEST123456", BUNDLE)?;
+        assert!(!old.has_shared_storage());
+        assert!(parse_storage(data, "other").is_err());
+        assert!(parse_storage(&data.replace("Entitlements", "Unknown"), BUNDLE).is_err());
+        Ok(())
+    }
 
     #[test]
     fn refresh_never_reinstalls() {
@@ -321,16 +482,16 @@ mod tests {
                         ID,
                         "list",
                         "--xml",
-                        "-b",
-                        BUNDLE,
                         "-a",
                         "CFBundleIdentifier",
                         "-a",
                         "CFBundleVersion",
+                        "-a",
+                        "SignerIdentity",
                     ],
                 ) => {
                     let app = if self.installed {
-                        "<dict><key>CFBundleIdentifier</key><string>org.example.app</string><key>CFBundleVersion</key><string>1</string></dict>"
+                        "<dict><key>CFBundleIdentifier</key><string>org.example.app</string><key>CFBundleVersion</key><string>1</string><key>SignerIdentity</key><string>Apple Development: Test</string></dict>"
                     } else {
                         ""
                     };
@@ -382,6 +543,52 @@ mod tests {
         assert_eq!(devices[0].version, "17.0");
         assert_eq!(fake.calls.borrow().len(), 3);
         pair_with(&fake, ID).unwrap();
+        assert!(!fake.calls.borrow().iter().any(|c| c.ends_with(" pair")));
+    }
+
+    #[test]
+    fn start_pairs_an_unknown_phone_then_validates() -> Result<()> {
+        struct NewPhone(Fake);
+        impl Tools for NewPhone {
+            fn run(&self, tool: &str, args: &[&str], seconds: u64) -> Result<String> {
+                if args.last() == Some(&"hostid")
+                    && !self.0.calls.borrow().iter().any(|c| c.ends_with(" pair"))
+                {
+                    return Ok(String::new());
+                }
+                self.0.run(tool, args, seconds)
+            }
+        }
+        let phone = NewPhone(Fake::default());
+        pair_with(&phone, ID)?;
+        let calls = phone.0.calls.borrow();
+        assert_eq!(calls.iter().filter(|c| c.ends_with(" pair")).count(), 1);
+        assert!(calls.last().unwrap().ends_with(" validate"));
+        Ok(())
+    }
+    #[test]
+    fn update_is_scoped_to_the_reviewed_app_and_build() {
+        let fake = Fake {
+            installed: true,
+            ..Fake::default()
+        };
+        for (bundle, build) in [
+            ("org.example.other", "1"),
+            ("org.example.APP", "1"),
+            (BUNDLE, "2"),
+        ] {
+            assert!(transfer(&fake, ID, FILE, bundle, true, Some(build)).is_err());
+        }
+        assert!(fake.calls.borrow().iter().all(|call| !call.ends_with(FILE)));
+        transfer(&fake, ID, FILE, BUNDLE, true, Some("1")).unwrap();
+        assert_eq!(
+            fake.calls
+                .borrow()
+                .iter()
+                .filter(|call| call.ends_with(FILE))
+                .count(),
+            1
+        );
     }
     #[test]
     fn install_or_upgrade_without_uninstall() {
@@ -390,7 +597,11 @@ mod tests {
                 installed,
                 ..Fake::default()
             };
-            transfer(&fake, ID, FILE, BUNDLE, false, None).unwrap();
+            if installed {
+                assert!(transfer(&fake, ID, FILE, BUNDLE, false, None).is_err());
+                assert!(fake.calls.borrow().iter().all(|s| !s.ends_with(FILE)));
+            }
+            transfer(&fake, ID, FILE, BUNDLE, installed, installed.then_some("1")).unwrap();
             assert!(fake.calls.borrow().last().unwrap().ends_with(FILE));
         }
     }

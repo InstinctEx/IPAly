@@ -10,7 +10,20 @@ cargo run -- preflight sample.ipa --identity "$IDENTITY" --profile "$PROFILE" --
 
 Review the device, profile team, bundle ID, options and expiration. Pass the returned digest as `--confirm "$DIGEST"` to `install` or `export` with the same arguments. Export requires `--output new.ipa` and refuses to replace existing files. Omit the device at both steps for offline export. For **This Mac**, use `--mac` for account preview, account prepare, preflight and either install or export. For iPhone installation, use a paired device and optionally add `--remember` for local refresh storage. Use `--wifi-refresh` at both steps to permit a paired Wi-Fi fallback for refresh. With an established direct developer session, use `--auto-renew` at both steps to permit profile renewal for the saved identity, team, device and exact App IDs. Hourly checks require a separate `schedule enable` command.
 
-For separate profiles use `--mode separate-profiles` and repeat `--profile`, main first. In main-only mode use `--remove-extension Payload/Example.app/PlugIns/Widget.appex` for individual removals or `--remove-extensions` for all. Repeat `--library` for trusted libraries already linked at build time. Preparation accepts up to 4 GiB of payload and 2 GiB per file. See `cargo run -- --help` for all commands.
+For phone updates include `--for-install` with `account preview`, `resolve` and `prepare`. Check the returned `installed_build` against the intended target. A matching installation requires approval even if account resources are reusable. To update, pass `--update-from` with the reviewed installed build to `install`. Omitting it means fresh installation only. A changed or missing update target stops the operation.
+
+Original IDs are the default. For an existing team-suffixed phone app only, pass `--match-installed` with `--adapt --for-install` at account review and approval, then `--match-installed` with `--personal-team` on preflight and update. The result must match an installed app. A manual update can opt into `--allow-login-reset` if shared storage cannot be preserved. This permission never carries over to refresh.
+
+For separate profiles use `--mode separate-profiles` and repeat `--profile`, main first. Use `--remove-extension Payload/Example.app/PlugIns/Widget.appex` for individual removals or `--remove-extensions` for all. Individual removals also work with separate profiles for retained extensions. Add `--adapt` to account preview, resolve and prepare for personal copies. With retained extensions and `--mode main-only`, this requests one registration and shares the host profile. Without adaptation, strict account preparation requires separate profiles or removing the extensions. If the returned plan sets `personal`, include `--personal-team TEAM` with that same team on preflight and install or export. Repeat `--library` for trusted libraries. IPAly links them in the temporary copy before signing. To inspect the planned actions offline, run `cargo run -- check-libraries Example.ipa --library Example.dylib`. Preparation accepts up to 4 GiB of payload and 2 GiB per file. See `cargo run -- --help` for all commands.
+
+## Check refresh status
+
+```sh
+cargo run -- schedule status
+cargo run -- refresh-list
+```
+
+These commands show the scheduler and saved inputs. Keep the output private because it can identify a device or account. Use `cargo run -- refresh "$KEY"` only after checking the saved target and build. It can reinstall the app. The `check-due` command can update every eligible saved app. See [refresh behavior](refresh.md#check-a-refresh).
 
 ## Local packaging
 
@@ -49,6 +62,6 @@ Separate profiles lists all three IDs and estimates 0–3 new registrations. Exi
 
 ## Scope and limits
 
-The inspector expects one Payload/*.app and recognizes direct PlugIns/*.appex extensions. It reads XML and binary Info.plist files and inventories embedded code by path. It checks ZIP header consistency, overlap, duplicates, unsafe paths and normalized path conflicts. Encrypted entries and symlinks are rejected. Only selected metadata is decompressed. A successful preview does not validate every payload byte.
+The inspector expects one Payload/*.app and recognizes direct `PlugIns/*.appex` and `Extensions/*.appex` bundles. It reads XML and binary Info.plist files and inventories embedded code by path. It checks ZIP header consistency, overlap, duplicates, unsafe paths and normalized path conflicts. Encrypted entries and symlinks are rejected. Only selected metadata is decompressed. A successful preview does not validate every payload byte.
 
 Limits include 50,000 ZIP entries, 75,000 paths including directories, 256 extension and nested app bundles, 1 MiB per decoded plist and 8 MiB total decoded metadata. Large or unusual legitimate packages may be rejected. ZIP and plist versions are pinned because the streaming checks use unstable APIs. Review these checks on upgrades.

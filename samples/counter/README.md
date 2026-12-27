@@ -16,10 +16,10 @@ Each output folder contains Counter.ipa and Example.dylib. The app weak-links th
 ## Acceptance on your test phone
 
 1. Record the Mac and iOS versions and initial App ID count if available. Connect and unlock your test iPhone. Select it in the desktop app and pair if needed.
-2. Drop build 1 into the app. Keep main-only signing. Supply a matching development profile and Keychain identity, or review the Xcode provisioning action before approving any account changes. Leave custom libraries empty. Review the bundle ID and team, install and launch.
+2. Drop build 1 into the app. Keep main-only signing. Use Apple Account signing or supply a matching development profile and Keychain identity. Review any new registrations before approval. Leave custom libraries empty. Review the bundle ID and team, install and launch.
 3. Expect **Build 1** and **No library loaded**. Tap Add one three times. Background and reopen the app to verify three saved taps.
 4. Drop build 2 into the app. Keep the same team, profile and ID. Select its Example.dylib under Custom libraries. Export to a new IPA and inspect the export. Expect one embedded library at Payload/Counter.app/Frameworks/Example.dylib. Reinspect the original and expect zero.
 5. Install build 2 with the same library selection over build 1 without deleting it. Launch and verify **Build 2**, **Example.dylib loaded** and the saved value of three. Check the registration count again. A successful export alone does not demonstrate a working upgrade.
-6. For a negative test, copy Example.dylib to Wrong.dylib and select only that copy for export. The operation should reject the mismatched library before installation.
+6. Copy Example.dylib to Renamed.dylib and select only that copy for export. IPAly should use its internal name, Example.dylib. For a negative test, select both files together. IPAly should reject the duplicate destination before signing.
 
 Keep signed exports, profiles and device identifiers outside version control.

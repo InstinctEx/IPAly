@@ -16,6 +16,23 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+// Only normalize the optional separator of a modern 8+16 hex UDID.
+// Never infer device identity from a name, suffix or portal record ID.
+pub(crate) fn same_device(a: &str, b: &str) -> bool {
+    fn compact(s: &str) -> Option<String> {
+        let s = s.trim();
+        let id = match s.split_once('-') {
+            Some((head, tail)) if head.len() == 8 && tail.len() == 16 => format!("{head}{tail}"),
+            None if s.len() == 24 => s.to_owned(),
+            _ => return None,
+        };
+        id.bytes()
+            .all(|c| c.is_ascii_hexdigit())
+            .then(|| id.to_ascii_uppercase())
+    }
+    a.eq_ignore_ascii_case(b) || compact(a).zip(compact(b)).is_some_and(|(x, y)| x == y)
+}
+
 fn validate_ids(device: &str, ids: &[String]) -> Result<()> {
     let hex = |s: &str| s.bytes().all(|c| c.is_ascii_hexdigit());
     ensure!(
@@ -25,6 +42,10 @@ fn validate_ids(device: &str, ids: &[String]) -> Result<()> {
                 .is_some_and(|(a, b)| a.len() == 8 && b.len() == 16 && hex(a) && hex(b)),
         "Select a valid iOS device"
     );
+    validate_bundle_ids(ids)
+}
+
+pub(crate) fn validate_bundle_ids(ids: &[String]) -> Result<()> {
     ensure!(
         (1..=257).contains(&ids.len()),
         "Select a main app and at most 256 extensions"
@@ -137,7 +158,7 @@ fn estimate(
     }
     let registered = devices
         .iter()
-        .find(|d| d.device_number.eq_ignore_ascii_case(device));
+        .find(|d| same_device(&d.device_number, device));
     if let Some(status) = registered.and_then(|d| d.status.as_deref()) {
         ensure!(
             !status.eq_ignore_ascii_case("disabled") && !status.eq_ignore_ascii_case("inactive"),
@@ -321,7 +342,7 @@ pub async fn prepare(
                 anyhow!("Device registration did not complete. Review team devices before retrying")
             })?;
         ensure!(
-            record.device_number.eq_ignore_ascii_case(device),
+            same_device(&record.device_number, device),
             "Apple returned a different device"
         );
     }
@@ -387,6 +408,51 @@ mod tests {
             available_quantity: Some(1),
         }
     }
+    #[test]
+    fn team_suffix_reuses_only_an_exact_registration() -> Result<()> {
+        let team = "TEST123456";
+        let target = crate::package::team_bundle_id("org.example.reader", team);
+        assert_eq!(target, "org.example.reader.TEST123456");
+        assert_eq!(crate::package::team_bundle_id(&target, team), target);
+        let mut res = response();
+        res.app_ids[0].identifier = target.clone();
+        let ids = [target];
+        let plan = estimate(team, PHONE, &ids, &[], &res, vec![])?;
+        assert!(plan.new_ids.is_empty());
+        assert!(plan.register_device);
+        res.app_ids[0].identifier.push_str(".widget");
+        assert_eq!(estimate(team, PHONE, &ids, &[], &res, vec![])?.new_ids, ids);
+        Ok(())
+    }
+
+    #[test]
+    fn device_registration_checks_the_entire_identifier() -> Result<()> {
+        let mut device = DeveloperDevice {
+            name: None,
+            device_id: None,
+            device_number: PHONE.replace('-', "").to_lowercase(),
+            status: None,
+        };
+        let check = |d: &DeveloperDevice| {
+            estimate(
+                "T",
+                PHONE,
+                &["org.example.app".into()],
+                std::slice::from_ref(d),
+                &response(),
+                vec![],
+            )
+        };
+        assert!(!check(&device)?.register_device);
+        device.status = Some("Disabled".into());
+        assert!(check(&device).is_err());
+        device.device_number.replace_range(0..1, "1");
+        assert!(check(&device)?.register_device);
+        assert!(!same_device(PHONE, &PHONE[9..]));
+        assert!(!same_device(PHONE, &PHONE.replace('-', "--")));
+        Ok(())
+    }
+
     #[test]
     fn exact_registrations_only() -> Result<()> {
         let ids = [

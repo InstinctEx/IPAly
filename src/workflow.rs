@@ -19,6 +19,11 @@ pub struct Options {
     pub wifi_refresh: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_renew: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal_team: Option<String>,
+    // Missing in legacy recipes which used the team's suffix.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub original_id: bool,
     pub separate: bool,
     pub remove_extensions: bool,
     #[serde(default)]
@@ -115,8 +120,23 @@ pub(crate) fn input_digest(
     libs: &LibraryHashes,
     separate: bool,
     removed: &[String],
+    personal_team: Option<&str>,
 ) -> Result<String> {
-    hash_json(&(hash, libs, separate, removed))
+    hash_json(&(hash, libs, separate, removed, personal_team))
+}
+
+pub fn check_libraries(ipa: &Path, sources: &[PathBuf]) -> Result<Vec<String>> {
+    ensure!((1..=32).contains(&sources.len()), "Select 1–32 libraries");
+    let tmp = tempfile::tempdir()?;
+    fs::set_permissions(
+        tmp.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )?;
+    let copy = tmp.path().join("input.ipa");
+    snapshot(ipa, &copy, 4 << 30)?;
+    let inv = package::unpack(&copy, tmp.path(), false)?;
+    let (libraries, _) = snapshot_libraries(tmp.path(), sources)?;
+    package::validate(tmp.path(), &inv, false, &libraries)
 }
 
 pub(crate) fn stage(inputs: Inputs) -> Result<Stage> {
@@ -134,7 +154,7 @@ pub(crate) fn stage_with_renewal(
     )?;
     let opt = &inputs.options;
     ensure!(
-        (!opt.remove_extensions && opt.remove_paths.is_empty()) || !opt.separate,
+        !opt.remove_extensions || !opt.separate,
         "Choose one extension policy"
     );
     ensure!(
@@ -146,11 +166,18 @@ pub(crate) fn stage_with_renewal(
     inputs.ipa = ipa;
     let (libraries, libs) = snapshot_libraries(tmp.path(), &inputs.libraries)?;
     inputs.libraries = libraries;
-    let input_digest = input_digest(&hash, &libs, opt.separate, &opt.remove_paths)?;
+    let input_digest = input_digest(
+        &hash,
+        &libs,
+        opt.separate,
+        &opt.remove_paths,
+        opt.personal_team.as_deref(),
+    )?;
     let source_digest = hash_json(&(opt, hash, libs))?;
     let mut inv = package::unpack(&inputs.ipa, tmp.path(), opt.remove_extensions)?;
     ensure!(
         !opt.auto_renew
+            || opt.personal_team.is_some()
             || opt.separate
             || opt.remove_extensions
             || inv
@@ -166,6 +193,13 @@ pub(crate) fn stage_with_renewal(
         &opt.remove_paths,
     )?;
     package::validate(tmp.path(), &inv, opt.remove_extensions, &inputs.libraries)?;
+    if let Some(team) = &opt.personal_team {
+        if opt.original_id {
+            crate::portal::validate_bundle_ids(&crate::account::ids(&inv, true)?)?;
+        } else {
+            package::personal_copy(tmp.path(), &mut inv, team)?;
+        }
+    }
     if let Some((expected, team, bundle)) = renewal {
         ensure!(
             opt.auto_renew
@@ -198,7 +232,11 @@ pub(crate) fn stage_with_renewal(
         &opt.identity,
         &inputs.profiles,
         opt.device.as_deref(),
-        opt.separate,
+        sign::Signing {
+            separate: opt.separate,
+            personal_team: opt.personal_team.as_deref(),
+            previous: None,
+        },
     )?;
     let bundle_id = inv.app.info.bundle_id.context("Missing bundle ID")?;
     let digest = hash_json(&(&source_digest, profiles, &summary))?;
@@ -245,7 +283,7 @@ pub(crate) fn publish(source: &Path, out: &Path) -> Result<()> {
 pub enum Destination<'a> {
     Export(&'a Path),
     Mac,
-    Phone,
+    Phone(Option<&'a str>, bool),
 }
 
 pub fn execute(
@@ -270,7 +308,7 @@ pub fn execute(
         stage.review.digest == confirm,
         "Inputs or options changed. Review again"
     );
-    if matches!(destination, Destination::Phone) {
+    if matches!(destination, Destination::Phone(..)) {
         let _guard = crate::refresh::lock()?;
         return finish(stage, destination, remember, false);
     }
@@ -283,12 +321,28 @@ pub(crate) fn finish(
     update_only: bool,
 ) -> Result<Receipt> {
     let opt = &s.inputs.options;
-    if matches!(destination, Destination::Phone) {
+    let mut previous = None;
+    if let Destination::Phone(update_from, allow_reset) = destination {
         let device = opt.device.as_ref().context("Select a USB device")?;
         ensure!(
             usb::reachable(device, update_only && opt.wifi_refresh)?,
             "Reconnect the selected device"
         );
+        if !update_only {
+            ensure!(
+                usb::installed_build(device, &s.review.bundle_id)?.as_deref() == update_from,
+                "The installed app changed. Review the selected IPA again."
+            );
+        }
+        if update_only || update_from.is_some() {
+            let storage = usb::installed_storage(
+                device,
+                &s.review.bundle_id,
+                update_only && opt.wifi_refresh,
+            )?;
+            storage.check_owner(&s.review.team, &s.review.bundle_id)?;
+            previous = Some((storage, allow_reset && !update_only));
+        }
     }
     let start = Instant::now();
     let summary = sign::sign(
@@ -296,7 +350,11 @@ pub(crate) fn finish(
         &opt.identity,
         &s.inputs.profiles,
         opt.device.as_deref(),
-        opt.separate,
+        sign::Signing {
+            separate: opt.separate,
+            personal_team: opt.personal_team.as_deref(),
+            previous: previous.as_ref().map(|(storage, allow)| (storage, *allow)),
+        },
     )?;
     ensure!(
         summary.team == s.review.team && summary.expires == s.review.expires,
@@ -312,13 +370,14 @@ pub(crate) fn finish(
     match destination {
         Destination::Export(path) => publish(&archive, path)?,
         Destination::Mac => installed_app = Some(crate::mac_target::install(&s.app)?),
-        Destination::Phone => {
+        Destination::Phone(update_from, _) => {
             crate::refresh::pause(&s)?;
             usb::install(
                 opt.device.as_deref().context("Missing device")?,
                 &archive,
                 update_only,
                 opt.wifi_refresh,
+                update_from,
             )?;
         }
     }
@@ -367,18 +426,22 @@ mod tests {
         fs::write(&lib, b"original")?;
         let first = tempfile::tempdir()?;
         let (_, hashes) = snapshot_libraries(first.path(), std::slice::from_ref(&lib))?;
-        let digest = input_digest("ipa", &hashes, false, &[])?;
-        assert_eq!(digest, input_digest("ipa", &hashes, false, &[])?);
-        assert_ne!(digest, input_digest("new ipa", &hashes, false, &[])?);
-        assert_ne!(digest, input_digest("ipa", &hashes, true, &[])?);
+        let digest = input_digest("ipa", &hashes, false, &[], None)?;
         assert_ne!(
             digest,
-            input_digest("ipa", &hashes, false, &["extension".into()])?
+            input_digest("ipa", &hashes, false, &[], Some("TEAM123456"))?
+        );
+        assert_eq!(digest, input_digest("ipa", &hashes, false, &[], None)?);
+        assert_ne!(digest, input_digest("new ipa", &hashes, false, &[], None)?);
+        assert_ne!(digest, input_digest("ipa", &hashes, true, &[], None)?);
+        assert_ne!(
+            digest,
+            input_digest("ipa", &hashes, false, &["extension".into()], None)?
         );
         fs::write(&lib, b"changed!")?;
         let second = tempfile::tempdir()?;
         let (_, changed) = snapshot_libraries(second.path(), &[lib])?;
-        assert_ne!(digest, input_digest("ipa", &changed, false, &[])?);
+        assert_ne!(digest, input_digest("ipa", &changed, false, &[], None)?);
         Ok(())
     }
     #[test]

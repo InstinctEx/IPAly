@@ -20,8 +20,16 @@ enum Command {
         #[command(subcommand)]
         action: Account,
     },
+    /// Check selected libraries in a disposable copy without signing or account access.
+    CheckLibraries {
+        ipa: PathBuf,
+        #[arg(long = "library", required = true)]
+        libraries: Vec<PathBuf>,
+    },
     /// Enumerate connected USB devices without pairing.
     Devices,
+    /// Check USB attachments without a trust handshake.
+    DeviceIds,
     /// Request pairing. Approve Trust on the selected phone.
     Pair {
         id: String,
@@ -60,6 +68,12 @@ enum Command {
         confirm: String,
         #[arg(long)]
         remember: bool,
+        /// Only upgrade the matching bundle at this reviewed build.
+        #[arg(long, requires = "device")]
+        update_from: Option<String>,
+        /// Allow loss of incompatible shared storage on this manual update only.
+        #[arg(long, requires = "update_from")]
+        allow_login_reset: bool,
     },
     RefreshList,
     /// Upgrade an existing app from protected inputs.
@@ -126,6 +140,15 @@ enum Account {
 #[derive(clap::Args)]
 struct Registration {
     ipa: PathBuf,
+    /// Use minimal capabilities while retaining original bundle IDs.
+    #[arg(long)]
+    adapt: bool,
+    /// Bind an install review to the matching user app on this phone.
+    #[arg(long, requires = "device")]
+    for_install: bool,
+    /// Target an existing team-suffixed install only. Never creates a new copy.
+    #[arg(long, requires_all = ["for_install", "adapt"])]
+    match_installed: bool,
     #[arg(long)]
     team: String,
     #[arg(long, required_unless_present = "mac", conflicts_with = "mac")]
@@ -146,7 +169,12 @@ impl Registration {
             &self.ipa,
             &self.team,
             self.device.as_deref(),
-            matches!(self.mode, Policy::SeparateProfiles),
+            account::RegistrationPolicy {
+                separate: matches!(self.mode, Policy::SeparateProfiles),
+                adapt: self.adapt,
+                for_install: self.for_install,
+                match_installed: self.match_installed,
+            },
             &self.removed,
             &self.libraries,
             approval,
@@ -162,6 +190,12 @@ enum Policy {
 #[derive(clap::Args)]
 struct Prepare {
     ipa: PathBuf,
+    /// Use minimal capabilities with the reviewed development team.
+    #[arg(long)]
+    personal_team: Option<String>,
+    /// Retain the identity of an existing team-suffixed app during an update.
+    #[arg(long, requires_all = ["personal_team", "device"])]
+    match_installed: bool,
     #[arg(long)]
     identity: String,
     #[arg(long, conflicts_with = "mac")]
@@ -177,7 +211,7 @@ struct Prepare {
     mode: Policy,
     #[arg(long)]
     remove_extensions: bool,
-    /// Omit a specific PlugIns/*.appex using its exact path from inspect --json.
+    /// Omit a specific .appex in PlugIns or Extensions using its exact path from inspect --json.
     #[arg(long = "remove-extension", conflicts_with = "remove_extensions")]
     remove_paths: Vec<String>,
     /// Allow saved refreshes to use this already-paired phone over Wi-Fi.
@@ -196,6 +230,8 @@ impl Prepare {
             libraries: p.libraries,
             options: workflow::Options {
                 identity: p.identity,
+                original_id: p.personal_team.is_some() && !p.match_installed,
+                personal_team: p.personal_team,
                 device: if p.mac {
                     Some(ipaly::mac_target::provisioning_udid()?)
                 } else {
@@ -224,6 +260,9 @@ fn show(kind: &str, b: &Bundle) {
 fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let (path, mode) = match cli.command {
+        Command::CheckLibraries { ipa, libraries } => {
+            return emit(workflow::check_libraries(&ipa, &libraries)?);
+        }
         Command::Account { action } => {
             return match action {
                 Account::Login { provider } => match account::login(&provider) {
@@ -253,6 +292,7 @@ fn run() -> anyhow::Result<()> {
                 }
             };
         }
+        Command::DeviceIds => return emit(usb::connected_ids()?),
         Command::Devices => return emit(usb::devices()?),
         Command::Identities => return emit(sign::identities()?),
         Command::Pair { id } => return usb::pair(&id),
@@ -279,6 +319,10 @@ fn run() -> anyhow::Result<()> {
             output,
             confirm,
         } => {
+            anyhow::ensure!(
+                !inputs.match_installed,
+                "Export keeps the original bundle ID"
+            );
             return emit(workflow::execute(
                 inputs.inputs()?,
                 &confirm,
@@ -290,11 +334,17 @@ fn run() -> anyhow::Result<()> {
             inputs,
             confirm,
             remember,
+            update_from,
+            allow_login_reset,
         } => {
+            anyhow::ensure!(
+                !inputs.match_installed || update_from.is_some(),
+                "Matching an installed ID requires a reviewed update"
+            );
             let destination = if inputs.mac {
                 workflow::Destination::Mac
             } else {
-                workflow::Destination::Phone
+                workflow::Destination::Phone(update_from.as_deref(), allow_login_reset)
             };
             return emit(workflow::execute(
                 inputs.inputs()?,

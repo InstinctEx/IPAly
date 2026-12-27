@@ -6,7 +6,7 @@ The earlier inspector fixture contains only synthetic plists and cannot launch. 
 samples/preview/build.sh target/qa/Preview-new.ipa
 ```
 
-Open the new IPA in IPAly. Select **This Mac**, choose **Main only** and sign in or provide a compatible Apple development profile. Choose **Sideload**. Approve new account resources only if prompted. Leave **Open after install** selected to launch the sample. Existing apps are protected. Keep signed output and account material outside Git.
+Open the new IPA in IPAly. Select **This Mac**, sign in or provide a compatible Apple development profile. Choose **Start**. Approve new account resources only if prompted. Leave **Open after install** selected to launch the sample. Existing apps are protected. To remove the sample, quit it and move its outer app bundle from `/Applications/iOS` to the Trash. Keep signed output and account material outside Git.
 
 The corrected sample launched on macOS 27.2.1 and displayed “Preview launched successfully.” Finder rejected the earlier signed IPA with error 1147.
 

@@ -46,3 +46,14 @@ xcuserdata/
 *.token
 .netrc
 .npmrc
+
+# Local audit notes and developer-only files
+/CODEX_AUDIT.md
+*.p7b
+*.p7c
+*.p12.bak
+*.pfx.bak
+*.csr
+*.jks
+*.keystore
+.pypirc

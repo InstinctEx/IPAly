@@ -6,7 +6,7 @@ struct Device: Decodable, Identifiable {
 }
 struct Inspection: Decodable {
     struct Info: Decodable {
-        let display_name, name, bundle_id, version, minimum_os: String?
+        let display_name, name, bundle_id, version, minimum_os, build: String?
     }
     struct Component: Decodable {
         let info: Info

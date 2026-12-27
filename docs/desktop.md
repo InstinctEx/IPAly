@@ -16,13 +16,19 @@ The script verifies an ad hoc local signature. Distribution still requires Devel
 
 ## Use
 
-1. Drag one local IPA onto the drop area or use **⌘O**. Inspect the ID estimate, extension warnings and dependencies. Choosing **Remove selected** shows a toggle for each extension. Checked extensions are stripped from the staged copy. Separate profiles changes only the preview until you supply matching profiles.
-2. Select **iPhone** or, on Apple silicon, **This Mac**. For the phone, connect and unlock it. Use **⌘R** to rescan. Select the destination and choose **Pair** if required. Trust the Mac on the device.
-3. Sign in, select your team if necessary, then choose **Sideload** or press **⌘Return**. With [local profiles](sign.md), select your identity and add the main profile first. A new certificate, device registration or App ID requires **Approve & Sideload**. Profile checks, signing and installation then run automatically. iPhone installs may update an existing app.
-4. **Open after install** launches a new Mac app by default. Existing apps in `/Applications/iOS` are protected. To uninstall, quit the installed app and move its outer .app bundle to the Trash. To save a signed archive, choose **Export IPA…**. **Show export** reveals the result.
+1. Drop an IPA or use **⌘O**. Open the info button for dependencies and warnings. IPAly keeps all extensions by default. Click the extension count to remove individual features or select **Use separate profiles**. With account signing and permission adaptation enabled, one shared profile is the default. Original bundle IDs are preserved unless you explicitly match an existing team-suffixed install.
+2. Connect an unlocked iPhone over USB or select **This Mac**. IPAly watches for USB changes while the window is active. Check the destination before starting.
+3. Click **Start** or press Return. Sign in when prompted. Select a team if needed. IPAly checks pairing and waits for **Trust** on your phone if required. New registrations and certificates require **Approve & Install**. For a matching development app, compare both builds and choose **Update** or **Approve & Update**. Apple device registration and USB pairing are independent. If the team has no matching device on file, registration requires approval even when the phone is paired.
+4. Use **Settings** for [local profiles](sign.md), matching a previously installed team suffix, [custom libraries](sign.md#extension-and-library-compatibility), refresh options and **Open after install**. Mac apps open by default. To uninstall, quit the app and move its outer bundle from `/Applications/iOS` to the Trash. **Export IPA…** saves a signed archive separately.
 5. Enable **Save inputs for refresh** before installing to retain a private local copy. Enable **Renew profiles with Apple** separately for prepared account profiles. You can also allow paired Wi-Fi for later refreshes. Open **Saved apps** to refresh manually with optional replacement profiles, main first. A paused recipe may contain an older version. **Forget** removes its local data without uninstalling the app.
 6. For automatic checks, put the app in its long-term location first and explicitly enable hourly checks in **Saved apps**. The user LaunchAgent can start immediately. Opted-in recipes request renewed profiles for existing registrations; installing automatically requires later expiry. Local profiles use a newer matching profile in Xcode's profile storage, or manual replacement for separate profiles. Disable checks before moving or deleting the app.
 7. Use **Sign in again** if the saved developer session is rejected or expired. Signing out clears the local session and Anisette state from Keychain. Cached profiles, certificates, saved recipes and installed apps remain; see [refresh and retention](refresh.md).
+
+## Saved apps
+
+<img src="images/refresh.png" width="420" alt="A synthetic saved iPhone app with automatic checks enabled">
+
+The clock opens **Saved apps**. **Refresh…** runs a manual refresh. **Disable** switches off scheduled checks for the Mac. See [refresh troubleshooting](refresh.md#check-a-refresh) for the distinction between signing again and extending expiry.
 
 ## Manual acceptance
 

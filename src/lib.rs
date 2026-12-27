@@ -7,6 +7,9 @@ use std::{
 use unicode_normalization::UnicodeNormalization;
 use zip::ZipArchive;
 
+// Only direct children of these top-level app directories are extensions.
+const EXTENSION_DIRS: [&str; 2] = ["PlugIns", "Extensions"];
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("ZIP error: {0}")]
@@ -235,7 +238,10 @@ pub fn inspect<R: Read + Seek>(mut reader: R) -> Result<Inventory> {
             continue;
         };
         let (parent, leaf) = relative.rsplit_once('/').unwrap_or(("", relative));
-        if dir && (leaf.ends_with(".app") || (parent == "PlugIns" && leaf.ends_with(".appex"))) {
+        if dir
+            && (leaf.ends_with(".app")
+                || (EXTENSION_DIRS.contains(&parent) && leaf.ends_with(".appex")))
+        {
             if result.extensions.len() + result.nested_apps.len() >= 256 {
                 return Err(Error::Invalid("too many app components".into()));
             }
@@ -253,7 +259,8 @@ pub fn inspect<R: Read + Seek>(mut reader: R) -> Result<Inventory> {
             result.frameworks.push(path)
         } else if !dir && leaf.ends_with(".dylib") {
             result.libraries.push(path)
-        } else if matches!(parent, "PlugIns" | "Frameworks" | "Watch" | "AppClips")
+        } else if EXTENSION_DIRS.contains(&parent)
+            || matches!(parent, "Frameworks" | "Watch" | "AppClips")
             || leaf.ends_with(".appex")
             || (dir && leaf.ends_with(".xpc"))
         {
